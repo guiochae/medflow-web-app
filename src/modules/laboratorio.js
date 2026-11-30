@@ -4,6 +4,7 @@ import { savePatientToFirestore } from '../firebase.js';
 import { showPastConsultationDetail } from './consulta.js';
 import { sendLabResultsToDoctor } from '../utils/whatsapp.js';
 import { syncPatientBilling } from './preconsulta.js';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 function normalizeString(str) {
   if (!str) return '';
@@ -1729,6 +1730,7 @@ export function showLocalLabReportPrintWindow(study, patient) {
       <meta charset="UTF-8">
       <title>Reporte de Resultados - ${study.name}</title>
       <style>
+        ${WATERMARK_PRINT_STYLE}
         body {
           font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
           color: #333;

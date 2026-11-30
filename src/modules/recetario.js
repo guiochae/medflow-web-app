@@ -6,6 +6,7 @@ import { showPastConsultationDetail } from './consulta.js';
 import { syncPatientBilling } from './preconsulta.js';
 import { getMedicationSalesPresentations, formatHierarchicalStock, getMedicationBaseUnit, normalizeUnitName } from './configuracion.js';
 import logoUrl from '../assets/logo.jpg';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 function searchMedications(query) {
   if (!query || query.trim().length < 2) return [];
@@ -2119,6 +2120,7 @@ export function printPrescriptionDocument(patient, recipe) {
           -webkit-print-color-adjust: exact !important;
           print-color-adjust: exact !important;
         }
+        ${WATERMARK_PRINT_STYLE}
         body {
           margin: 0;
           padding: 20px;

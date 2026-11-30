@@ -41,6 +41,7 @@ function isCurrentUserAdmin() {
   }
 }
 import logoUrl from '../assets/logo.jpg';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 export function renderPreconsulta(container) {
   const state = getAppState();
@@ -2242,6 +2243,7 @@ export function showLocalLabReportPrintWindow_OLD(study, patient) {
       <meta charset="UTF-8">
       <title>Reporte de Resultados - ${study.name}</title>
       <style>
+        ${WATERMARK_PRINT_STYLE}
         body {
           font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
           color: #333;
@@ -3824,6 +3826,7 @@ function printBillingVoucher(patient, bill) {
         <title>Comprobante de Pago - ${bill.id}</title>
         <style>
           @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+          ${WATERMARK_PRINT_STYLE}
           body {
             font-family: 'Inter', sans-serif;
             color: #333;
@@ -4438,6 +4441,7 @@ function printSurgicalRecordInHistory(surg, patient, stateObj) {
       <head>
         <title>Reporte Post-Operatorio - ${surg.id}</title>
         <style>
+          ${WATERMARK_PRINT_STYLE}
           body {
             font-family: Arial, sans-serif;
             color: #333;

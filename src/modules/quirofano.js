@@ -2,6 +2,7 @@
 import { getAppState, saveAppState, setActivePatientId } from '../main.js';
 import { savePatientToFirestore } from '../firebase.js';
 import { findExistingPatientByDpi, showDuplicatePatientModal } from '../utils/patientDpiValidator.js';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 // Catálogo de Procedimientos Quirúrgicos Comunes
 const SURGICAL_PROCEDURES_CATALOG = [
@@ -1004,6 +1005,7 @@ export function renderQuirofano(container) {
         <head>
           <title>Reporte Post-Operatorio - ${surg.id}</title>
           <style>
+            ${WATERMARK_PRINT_STYLE}
             body {
               font-family: Arial, sans-serif;
               color: #333;

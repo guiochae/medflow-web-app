@@ -2,6 +2,7 @@
 import { getAppState, saveAppState, getActivePatientId, setActivePatientId, isAdminUser } from '../main.js';
 import { showPastConsultationDetail } from './consulta.js';
 import { syncPatientBilling } from './preconsulta.js';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 // Lista temporal de estudios de imagenología agregados en la orden externa activa
 let currentOrderImaging = [];
@@ -1588,7 +1589,7 @@ export function showUltrasoundPrintWindow(patient, report) {
       <title>Reporte de Ultrasonido - ${report.typeName}</title>
       <style>
         @import url('https://fonts.googleapis.com/css2?family=Lora:ital,wght@0,400;0,700;1,400&family=Montserrat:wght@400;600;700;800&display=swap');
-        
+        ${WATERMARK_PRINT_STYLE}
         * {
           box-sizing: border-box;
         }

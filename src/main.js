@@ -15,6 +15,13 @@ import { renderAttendanceKioskView } from './modules/attendanceKioskView.js';
 import { deduplicateAndSanitizeNursingStaff } from './modules/enfermeriaDepartment.js';
 import { initWhatsAppReceptionistBridge } from './utils/whatsapp.js';
 import logoUrl from './assets/logo.jpg';
+import watermarkUrl from './assets/logo_watermark.png';
+
+// Inyectar URL procesada por Vite de la marca de agua en variables CSS de la aplicación
+if (typeof document !== 'undefined' && document.documentElement) {
+  document.documentElement.style.setProperty('--watermark-img', `url("${watermarkUrl}")`);
+}
+
 import medflowDb from './data/medflow_db.json';
 import {
   db,

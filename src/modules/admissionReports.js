@@ -1,6 +1,7 @@
 // src/modules/admissionReports.js
 import { getAppState } from '../main.js';
 import logoUrl from '../assets/logo.jpg';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 /**
  * Muestra el modal de selección múltiple de reportes de ingreso hospitalario o emergencia.
@@ -599,6 +600,7 @@ export function generateAndPrintAdmissionReports(episodeData, patient, selectedR
           * {
             box-sizing: border-box;
           }
+          ${WATERMARK_PRINT_STYLE}
           body {
             font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
             color: #1e293b;

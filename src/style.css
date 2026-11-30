@@ -5,7 +5,7 @@
 body[data-theme="light"], :root {
   --bg-primary: #f8fafc;
   --bg-secondary: #ffffff;
-  --bg-card: #ffffff;
+  --bg-card: rgba(255, 255, 255, 0.94);
   --bg-card-hover: #f1f5f9;
   
   --accent-primary: #2563eb;       /* Royal Blue */
@@ -32,6 +32,13 @@ body[data-theme="light"], :root {
   --radius-sm: 8px;
   --radius-md: 16px;
   --radius-lg: 24px;
+
+  /* Watermark variables */
+  --watermark-img: url('./assets/logo_watermark.png');
+  --watermark-opacity-screen: 0.055;
+  --watermark-opacity-modal: 0.05;
+  --watermark-opacity-card: 0.04;
+  --watermark-opacity-print: 0.08;
 }
 
 body[data-theme="dark"] {
@@ -57,6 +64,12 @@ body[data-theme="dark"] {
   --shadow-sm: 0 4px 10px rgba(0, 0, 0, 0.3);
   --shadow-md: 0 10px 25px rgba(0, 0, 0, 0.5);
   --shadow-lg: 0 20px 40px rgba(0, 0, 0, 0.7);
+
+  /* Watermark variables */
+  --watermark-opacity-screen: 0.07;
+  --watermark-opacity-modal: 0.06;
+  --watermark-opacity-card: 0.05;
+  --watermark-opacity-print: 0.08;
 }
 
 /* Reset */
@@ -279,6 +292,7 @@ body {
 
 /* Main Content Area */
 .main-content {
+  position: relative;
   flex-grow: 1;
   padding: 2.5rem;
   overflow-y: auto;
@@ -286,6 +300,37 @@ body {
   flex-direction: column;
   gap: 2rem;
   max-width: calc(100vw - 280px);
+}
+
+/* Watermark de fondo en todas las pantallas del sistema */
+.main-content::before {
+  content: '';
+  position: fixed;
+  top: 50%;
+  left: calc(50% + 140px);
+  transform: translate(-50%, -50%);
+  width: min(540px, 60vw);
+  height: min(540px, 60vw);
+  background-image: var(--watermark-img);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: var(--watermark-opacity-screen);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.main-content > * {
+  position: relative;
+  z-index: 1;
+}
+
+@media (max-width: 768px) {
+  .main-content::before {
+    left: 50%;
+    width: min(340px, 75vw);
+    height: min(340px, 75vw);
+  }
 }
 
 .module-header {
@@ -963,7 +1008,9 @@ tbody tr:hover {
   padding: 2rem;
 }
 
-.modal-content {
+.modal-content,
+.modal-container,
+.modal-card {
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
   border-radius: var(--radius-md);
@@ -974,6 +1021,35 @@ tbody tr:hover {
   flex-direction: column;
   box-shadow: var(--shadow-lg);
   animation: modalSlideUp 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  position: relative;
+  overflow: hidden;
+}
+
+/* Watermark de fondo en todas las ventanas / modales del sistema */
+.modal-content::before,
+.modal-container::before,
+.modal-card::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(380px, 70%);
+  height: min(380px, 70%);
+  background-image: var(--watermark-img);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: var(--watermark-opacity-modal);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.modal-header,
+.modal-body,
+.modal-footer {
+  position: relative;
+  z-index: 1;
 }
 
 @keyframes modalSlideUp {
@@ -1117,6 +1193,31 @@ tbody tr:hover {
   font-family: 'Outfit', 'Plus Jakarta Sans', Arial, sans-serif;
   max-width: 700px;
   margin: 0 auto;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Watermark en recetario y órdenes */
+.prescription-preview-box::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(420px, 70%);
+  height: min(420px, 70%);
+  background-image: var(--watermark-img);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: var(--watermark-opacity-print);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.prescription-preview-box > * {
+  position: relative;
+  z-index: 1;
 }
 
 .prescription-preview-header {
@@ -1261,6 +1362,16 @@ tbody tr:hover {
     margin: 0 !important;
     padding: 0 !important;
     background: white !important;
+    position: relative !important;
+  }
+
+  #prescription-print-modal .modal-content::before,
+  #clinical-history-modal .modal-content::before,
+  .prescription-preview-box::before {
+    display: block !important;
+    opacity: 0.08 !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
   .no-print {
     display: none !important;
@@ -1407,6 +1518,26 @@ tbody tr:hover {
   font-family: var(--font-body);
   padding: 20px;
   box-sizing: border-box;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Watermark en pantalla de Login */
+.login-screen-wrapper::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(650px, 85vw);
+  height: min(650px, 85vw);
+  background-image: var(--watermark-img);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: 0.08;
+  pointer-events: none;
+  z-index: 0;
 }
 
 .login-card {
@@ -1418,6 +1549,31 @@ tbody tr:hover {
   padding: 2.5rem 2rem;
   box-shadow: 0 20px 40px rgba(15, 23, 42, 0.3);
   animation: fadeIn 0.4s ease-out;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Watermark sutil en tarjeta de Login */
+.login-card::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 280px;
+  height: 280px;
+  background-image: var(--watermark-img);
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: contain;
+  opacity: 0.045;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.login-card > * {
+  position: relative;
+  z-index: 1;
 }
 
 .login-logo-container {
