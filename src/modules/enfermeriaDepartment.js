@@ -1,6 +1,8 @@
 // src/modules/enfermeriaDepartment.js
 import { saveAppState, saveToFirestore } from '../main.js';
 import { db, doc, setDoc } from '../firebase.js';
+import logoUrl from '../assets/logo.jpg';
+import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
 // ==============================================================================
 // 👩‍⚕️ SUBMÓDULO: GESTIÓN INTEGRAL DEL DEPARTAMENTO DE ENFERMERÍA (RRHH)
@@ -107,6 +109,54 @@ export function getEmployeeExitInfo(emp, targetMonth, state) {
   };
 }
 
+function normalizeTextNoAccents(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+}
+
+const NON_NURSING_POSITION_REGEX = /\b(administracion|administrador|administrativo|administrativa|lavanderia|limpieza|mantenimiento|intendencia|conserje|aseo|servicios generales|laboratorio|laboratorista|farmacia|farmaceutico|farmaceutica|recepcion|recepcionista|secretaria|secretario|contador|contabilidad|cajero|cajera|medico|medica|doctor|doctora|cirujano|cirujana|anestesiologo|anestesiologa|radiologo|radiologa|imagenologia|bodega|bodeguero|bodeguera|guardia|seguridad|chofer|piloto|cocina|cocinero|cocinera|gerencia|gerente|sistemas|informatica)\b/i;
+
+const NON_NURSING_DEPT_REGEX = /\b(administracion|lavanderia|limpieza|mantenimiento|laboratorio|farmacia|imagenologia|consulta externa)\b/i;
+
+/**
+ * Determina estrictamente si un empleado pertenece al Departamento de Enfermería.
+ * Excluye personal de Administración, Lavandería, Limpieza y Mantenimiento, Laboratorio, etc.,
+ * aunque hayan sido guardados accidentalmente bajo el departamento por defecto "Enfermería".
+ */
+export function isNursingDepartmentEmployee(emp) {
+  if (!emp) return false;
+  const dept = normalizeTextNoAccents(emp.department);
+  const pos = normalizeTextNoAccents(emp.position || emp.role);
+  const name = normalizeTextNoAccents(emp.name);
+
+  if (name.includes('vanessa morales')) return true;
+
+  // 1. Si el puesto/cargo es explícitamente de enfermería, incluir
+  const isExplicitNursingPos = /enfermer|\ba\.?\s*e\.?\b|aux\.?\s*(de\s*)?enferm|jefa?\s*(de\s*)?(departamento\s*de\s*)?enferm/i.test(pos);
+  if (isExplicitNursingPos) return true;
+
+  // 2. Excluir explícitamente puestos de otras áreas (Administración, Lavandería, Limpieza y Mantenimiento, Laboratorio, etc.)
+  if (NON_NURSING_POSITION_REGEX.test(pos)) return false;
+
+  // 3. Excluir departamentos explícitamente no asistenciales de enfermería si no tienen puesto de enfermería
+  if (NON_NURSING_DEPT_REGEX.test(dept)) return false;
+
+  // 4. Prefijo clínico oficial de enfermería en el nombre o plantilla base
+  const hasNursingNamePrefix = /^(a\.e\.|ae\.|e\.)\s+/i.test(String(emp.name || '').trim());
+  const inSample = DEFAULT_NURSING_ROSTER_SAMPLE.some(s => isSameNursingPerson(s.name, emp.name));
+  if (hasNursingNamePrefix || inSample) return true;
+
+  // 5. Fallback conservador: solo si el departamento es Enfermería y el puesto no contradice
+  if (dept.includes('enfermer') && (!pos || pos.includes('asistencial') || pos.includes('clinico') || pos.includes('turno'))) {
+    return true;
+  }
+
+  return false;
+}
+
 export function deduplicateAndSanitizeNursingStaff(state) {
   if (!state) return { changed: false, removedIds: [] };
   state.administracion_employees = Array.isArray(state.administracion_employees) ? state.administracion_employees : [];
@@ -115,13 +165,21 @@ export function deduplicateAndSanitizeNursingStaff(state) {
 
   let changed = false;
 
-  // 1. Saneamiento de matrices schedule en todos los roles: eliminar claves duplicadas con 0 turnos
+  // 1. Saneamiento de matrices schedule en todos los roles: eliminar claves duplicadas y personal ajeno a Enfermería
   state.administracion_enfermeria_roles.forEach(roster => {
     if (!roster || !roster.schedule) return;
     const keys = Object.keys(roster.schedule);
     const keyShiftCounts = {};
 
     keys.forEach(k => {
+      // Eliminar del schedule a colaboradores que explícitamente NO pertenecen a Enfermería (Administración, Lavandería, Limpieza, etc.)
+      const matchedEmp = state.administracion_employees.find(e => e && isSameNursingPerson(e.name, k));
+      if (matchedEmp && !isNursingDepartmentEmployee(matchedEmp)) {
+        delete roster.schedule[k];
+        changed = true;
+        return;
+      }
+
       let activeCount = 0;
       const sched = roster.schedule[k] || {};
       Object.keys(sched).forEach(d => {
@@ -133,10 +191,11 @@ export function deduplicateAndSanitizeNursingStaff(state) {
       keyShiftCounts[k] = activeCount;
     });
 
-    for (let i = 0; i < keys.length; i++) {
-      for (let j = i + 1; j < keys.length; j++) {
-        const k1 = keys[i];
-        const k2 = keys[j];
+    const activeKeys = Object.keys(roster.schedule);
+    for (let i = 0; i < activeKeys.length; i++) {
+      for (let j = i + 1; j < activeKeys.length; j++) {
+        const k1 = activeKeys[i];
+        const k2 = activeKeys[j];
         if (roster.schedule[k1] && roster.schedule[k2] && isSameNursingPerson(k1, k2)) {
           const c1 = keyShiftCounts[k1] || 0;
           const c2 = keyShiftCounts[k2] || 0;
@@ -161,15 +220,7 @@ export function deduplicateAndSanitizeNursingStaff(state) {
   });
 
   // 2. Deduplicar lista de empleados en state.administracion_employees (ESTRICTAMENTE PARA PERSONAL DE ENFERMERÍA)
-  const isNursingMember = (emp) => {
-    if (!emp) return false;
-    const dept = String(emp.department || '').toLowerCase();
-    const pos = String(emp.position || '').toLowerCase();
-    const isDept = dept.includes('enferm');
-    const isPos = /enfermer|auxiliar de enfermeria|jefa de departamento de enfermeria/i.test(pos);
-    const inSample = DEFAULT_NURSING_ROSTER_SAMPLE.some(s => isSameNursingPerson(s.name, emp.name));
-    return isDept || isPos || inSample;
-  };
+  const isNursingMember = (emp) => isNursingDepartmentEmployee(emp);
 
   const consolidated = [];
   const removedIds = [];
@@ -708,10 +759,10 @@ function renderEnfermeriaRosterView(container, state) {
           </tr>
 
           <tr style="background: #1e293b; color: #e2e8f0; font-weight: bold; border-bottom: 2px solid #475569;">
-            <th style="padding: 4px 10px; text-align: left; position: sticky; left: 0; background: #1e293b; z-index: 5; border-right: 2px solid #334155; font-size: 0.7rem; color: var(--accent-primary);">
+            <th style="padding: 4px 10px; text-align: left; position: sticky; left: 0; background: #1e293b; z-index: 5; border-right: 2px solid #334155; font-size: 0.7rem; color: #38bdf8;">
               ROL MENSUAL
             </th>
-            <th style="padding: 4px 8px; text-align: left; position: sticky; left: 160px; background: #1e293b; z-index: 5; border-right: 2px solid #334155; font-size: 0.7rem; color: var(--text-muted);">
+            <th style="padding: 4px 8px; text-align: left; position: sticky; left: 160px; background: #1e293b; z-index: 5; border-right: 2px solid #334155; font-size: 0.7rem; color: #cbd5e1;">
               JORNADA
             </th>
             ${Array.from({ length: totalDays }, (_, i) => {
@@ -726,7 +777,7 @@ function renderEnfermeriaRosterView(container, state) {
                 </th>
               `;
             }).join('')}
-            <th colspan="6" style="padding: 3px; background: #0f172a; color: var(--text-muted); font-size: 0.68rem; border-left: 2px solid #334155;">
+            <th colspan="6" style="padding: 3px; background: #0f172a; color: #cbd5e1; font-size: 0.68rem; border-left: 2px solid #334155;">
               TOTALES Y EQUIDAD
             </th>
           </tr>
@@ -771,7 +822,7 @@ function renderEnfermeriaRosterView(container, state) {
                   </div>
                 </td>
 
-                <td style="padding: 6px 8px; text-align: left; position: sticky; left: 160px; background: #0f172a; z-index: 4; border-right: 2px solid #334155; font-size: 0.68rem; color: var(--text-muted);">
+                <td style="padding: 6px 8px; text-align: left; position: sticky; left: 160px; background: #0f172a; z-index: 4; border-right: 2px solid #334155; font-size: 0.68rem; color: #cbd5e1;">
                   ${emp.position || emp.role || 'Enfermero/a'}
                 </td>
 
@@ -2397,183 +2448,559 @@ export function printShiftChangeVoucher(change, state) {
 }
 
 export function printOfficialRosterDocument(rosterObj, totalDays, yearNum, monthNum, monthNames, dayLetters, rosterStaff, state) {
-  const printWindow = window.open('', '_blank', 'width=1100,height=750');
+  const printWindow = window.open('', '_blank', 'width=1200,height=800');
   if (!printWindow) {
     alert("Por favor habilite las ventanas emergentes para imprimir el rol oficial.");
     return;
   }
 
+  const curMonthKey = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}`;
   const monthTitle = `${monthNames[monthNum].toUpperCase()} DE ${yearNum}`;
+  const clinic = (state && state.clinicInfo) || {};
+  const headerLogoSrc = clinic.logoData || logoUrl;
+
+  // Asegurar estrictamente que solo personal de Enfermería (sin Jefa) figure en el documento impreso
+  const cleanStaff = (rosterStaff || []).filter(emp => isNursingDepartmentEmployee(emp) && !isEmployeeJefa(emp));
+
+  // Precalcular cambios de turno del mes (autorizados y pendientes)
+  const monthChangesAll = ((state && state.administracion_enfermeria_cambios) || []).filter(c => {
+    if (!c) return false;
+    const cMonth = c.month || (c.date ? c.date.substring(0, 7) : '');
+    return cMonth === curMonthKey || (c.date && c.date.startsWith(curMonthKey));
+  });
+  const authorizedChanges = monthChangesAll.filter(c => c.status === 'Autorizado');
+  const pendingChanges = monthChangesAll.filter(c => c.status === 'Pendiente');
+
+  // Precalcular cobertura diaria (Mañana y Noche)
+  const dailyCoverage = { M: {}, T: {}, N: {}, MX: {}, '8H': {}, '18H': {}, '24H': {}, 'M/T': {} };
+  for (let d = 1; d <= totalDays; d++) {
+    dailyCoverage.M[d] = 0;
+    dailyCoverage.T[d] = 0;
+    dailyCoverage.N[d] = 0;
+    dailyCoverage.MX[d] = 0;
+    dailyCoverage['8H'][d] = 0;
+    dailyCoverage['18H'][d] = 0;
+    dailyCoverage['24H'][d] = 0;
+    dailyCoverage['M/T'][d] = 0;
+
+    cleanStaff.forEach(emp => {
+      const exitInfo = getEmployeeExitInfo(emp, curMonthKey, state);
+      const isExitMonth = (exitInfo.exitMonth === curMonthKey && exitInfo.exitDay !== null);
+      if (isExitMonth && d > exitInfo.exitDay) return;
+
+      const shift = rosterObj.schedule?.[emp.name]?.[d] || 'L';
+      if (shift === 'M') dailyCoverage.M[d]++;
+      else if (shift === 'T') dailyCoverage.T[d]++;
+      else if (shift === 'N') dailyCoverage.N[d]++;
+      else if (shift === 'MX' || shift === 'M/T') {
+        dailyCoverage.MX[d]++;
+        dailyCoverage.M[d]++;
+        dailyCoverage.T[d]++;
+      }
+      else if (shift === '8H' || shift === 'D') dailyCoverage['8H'][d]++;
+      else if (shift === '18H') dailyCoverage['18H'][d]++;
+      else if (shift === '24H') dailyCoverage['24H'][d]++;
+    });
+  }
+
+  const printedDate = new Date().toLocaleDateString('es-GT', { day: '2-digit', month: '2-digit', year: 'numeric' });
 
   printWindow.document.write(`
     <!DOCTYPE html>
     <html lang="es">
     <head>
       <meta charset="UTF-8">
-      <title>Rol de Turnos - ${monthTitle}</title>
+      <title>Rol de Turnos de Enfermería - ${monthTitle}</title>
       <style>
-        @page { size: landscape; margin: 8mm; }
+        @page {
+          size: letter landscape;
+          margin: 6mm;
+        }
+        * {
+          box-sizing: border-box;
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
+          color-adjust: exact !important;
+        }
+        ${WATERMARK_PRINT_STYLE}
         body {
-          font-family: Arial, Helvetica, sans-serif;
+          font-family: 'Segoe UI', Arial, Helvetica, sans-serif;
           margin: 0;
-          padding: 10px;
-          color: #000;
-          background: #fff;
-          font-size: 9px;
+          padding: 8px 10px;
+          color: #0f172a;
+          background: #ffffff;
+          font-size: 8.5px;
+        }
+        .no-print-bar {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          background: #eff6ff;
+          border: 1px solid #93c5fd;
+          border-radius: 6px;
+          padding: 8px 14px;
+          margin-bottom: 10px;
+          font-size: 11px;
+          color: #1e3a8a;
+        }
+        .btn-print-now {
+          background: #2563eb;
+          color: #ffffff;
+          border: none;
+          border-radius: 5px;
+          padding: 6px 14px;
+          font-weight: 700;
+          font-size: 11px;
+          cursor: pointer;
+        }
+        @media print {
+          .no-print-bar { display: none !important; }
+          body { padding: 0 !important; }
         }
         .header {
-          text-align: center;
-          margin-bottom: 10px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          border-bottom: 2.5px solid #1e3a8a;
+          padding-bottom: 6px;
+          margin-bottom: 6px;
+          gap: 12px;
         }
-        .header h1 {
+        .header-left {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+        }
+        .header-logo {
+          height: 46px;
+          width: auto;
+          object-fit: contain;
+        }
+        .header-title h1 {
           margin: 0;
-          font-size: 15px;
-          letter-spacing: 1px;
+          font-size: 14px;
+          font-weight: 800;
+          color: #1e3a8a;
+          letter-spacing: 0.5px;
         }
-        .header h2 {
+        .header-title h2 {
           margin: 2px 0 0 0;
-          font-size: 13px;
-          color: #222;
+          font-size: 11px;
+          font-weight: 700;
+          color: #0284c7;
         }
-        table {
+        .header-meta {
+          text-align: right;
+          font-size: 8px;
+          color: #475569;
+          line-height: 1.4;
+        }
+        .legend-bar {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 4px;
+          background: #f8fafc;
+          border: 1px solid #cbd5e1;
+          border-radius: 5px;
+          padding: 4px 8px;
+          margin-bottom: 6px;
+        }
+        .legend-group {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          gap: 4px;
+        }
+        .legend-pill {
+          display: inline-block;
+          padding: 2px 5px;
+          border-radius: 3px;
+          font-weight: 800;
+          font-size: 7.5px;
+          color: #ffffff;
+          line-height: 1.1;
+        }
+        .jefatura-banner {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          background: #eef2ff;
+          border: 1px solid #a5b4fc;
+          border-left: 3.5px solid #4f46e5;
+          border-radius: 4px;
+          padding: 4px 8px;
+          margin-bottom: 6px;
+          font-size: 8px;
+          color: #312e81;
+        }
+        table.roster-print-table {
           width: 100%;
           border-collapse: collapse;
           text-align: center;
-          font-family: monospace;
-          font-size: 8.5px;
+          font-family: 'Consolas', 'Courier New', monospace;
+          font-size: 7.5px;
+          table-layout: auto;
         }
-        th, td {
-          border: 1px solid #000;
-          padding: 3px 1px;
+        table.roster-print-table th,
+        table.roster-print-table td {
+          border: 1px solid #334155;
+          padding: 2px 1px;
+          vertical-align: middle;
         }
-        th {
-          background: #f1f5f9;
+        .th-dark {
+          background: #0f172a !important;
+          color: #f8fafc !important;
+          font-weight: 700;
         }
-        .weekend {
-          background: #fed7aa !important;
-          font-weight: bold;
+        .th-subdark {
+          background: #1e293b !important;
+          color: #e2e8f0 !important;
+          font-weight: 700;
+        }
+        .th-weekend-num {
+          background: #92400e !important;
+          color: #fef08a !important;
+          font-weight: 800;
+        }
+        .th-weekend-day {
+          background: #b45309 !important;
+          color: #fef9c3 !important;
+          font-weight: 800;
         }
         .name-col {
-          text-align: left;
-          padding-left: 4px;
+          text-align: left !important;
+          padding: 3px 5px !important;
           white-space: nowrap;
-          font-weight: bold;
+          font-family: 'Segoe UI', Arial, sans-serif;
+          font-weight: 700;
+          font-size: 7.8px;
+          background: #0f172a !important;
+          color: #f8fafc !important;
+        }
+        .cargo-col {
+          text-align: left !important;
+          padding: 3px 5px !important;
+          white-space: nowrap;
+          font-family: 'Segoe UI', Arial, sans-serif;
+          font-size: 6.8px;
+          background: #1e293b !important;
+          color: #cbd5e1 !important;
+        }
+        .cell-weekend {
+          background: #fef3c7 !important;
+        }
+        .cell-weekday {
+          background: #ffffff !important;
+        }
+        .shift-pill {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 17px;
+          width: 100%;
+          padding: 2px 1px;
+          border-radius: 3px;
+          font-weight: 800;
+          font-size: 7.2px;
+          line-height: 1.15;
+          color: #ffffff;
+          letter-spacing: -0.2px;
+        }
+        .cell-covering {
+          box-shadow: inset 0 0 0 1.5px #0284c7 !important;
+        }
+        .cell-covered {
+          box-shadow: inset 0 0 0 1.5px #9333ea !important;
+        }
+        .cell-pending {
+          box-shadow: inset 0 0 0 1.5px #f59e0b !important;
+        }
+        .cell-fatigue {
+          border: 1.5px solid #dc2626 !important;
+        }
+        .baja-cell {
+          background: #fee2e2 !important;
+          color: #dc2626 !important;
+          font-weight: 800;
+          font-size: 6.2px;
+        }
+        .tot-m { background: #0f172a !important; color: #38bdf8 !important; font-weight: 800; }
+        .tot-t { background: #0f172a !important; color: #4ade80 !important; font-weight: 800; }
+        .tot-n { background: #0f172a !important; color: #f87171 !important; font-weight: 800; }
+        .tot-l { background: #0f172a !important; color: #cbd5e1 !important; font-weight: 800; }
+        .tot-esp { background: #0f172a !important; color: #fbbf24 !important; font-weight: 800; }
+        .tot-hrs { background: #0f172a !important; color: #c4b5fd !important; font-weight: 800; }
+        .cov-m-label {
+          text-align: left !important;
+          padding: 4px 6px !important;
+          background: #0f172a !important;
+          color: #38bdf8 !important;
+          font-family: 'Segoe UI', Arial, sans-serif;
+          font-weight: 800;
+          font-size: 7.8px;
+        }
+        .cov-m-cell {
+          background: #e0f2fe !important;
+          color: #0369a1 !important;
+          font-weight: 800;
+          font-size: 7.5px;
+        }
+        .cov-n-label {
+          text-align: left !important;
+          padding: 4px 6px !important;
+          background: #0f172a !important;
+          color: #f87171 !important;
+          font-family: 'Segoe UI', Arial, sans-serif;
+          font-weight: 800;
+          font-size: 7.8px;
+        }
+        .cov-n-cell {
+          background: #fee2e2 !important;
+          color: #b91c1c !important;
+          font-weight: 800;
+          font-size: 7.5px;
+        }
+        .cov-low {
+          color: #dc2626 !important;
+          font-weight: 900 !important;
+        }
+        .cov-note {
+          background: #0f172a !important;
+          color: #cbd5e1 !important;
+          font-family: 'Segoe UI', Arial, sans-serif;
+          font-size: 7px;
+          font-weight: 600;
+        }
+        .changes-annex {
+          margin-top: 7px;
+          padding: 5px 8px;
+          background: #f0f9ff;
+          border: 1px solid #7dd3fc;
+          border-left: 3px solid #0284c7;
+          border-radius: 4px;
+          font-size: 7.5px;
+          color: #0f172a;
         }
         .signatures {
           display: flex;
           justify-content: space-around;
-          margin-top: 30px;
+          margin-top: 24px;
           page-break-inside: avoid;
         }
         .sign-box {
           text-align: center;
           width: 260px;
-          border-top: 1px solid #000;
+          border-top: 1.5px solid #0f172a;
           padding-top: 4px;
-          font-size: 9px;
-          font-weight: bold;
+          font-size: 8.5px;
+          font-weight: 700;
+          color: #0f172a;
         }
       </style>
     </head>
     <body>
+      <div class="no-print-bar">
+        <div>
+          <strong>🖨️ Vista Previa Oficial a Color</strong> &mdash; En el diálogo de impresión asegúrese de mantener activada la casilla <em>"Gráficos de fondo"</em> para conservar todos los colores de horarios y encabezados.
+        </div>
+        <button class="btn-print-now" onclick="window.print()">🖨️ Imprimir / Guardar PDF</button>
+      </div>
+
       <div class="header">
-        <h1>HOSPITAL PRIVADO DE SAYAXCHE PETEN</h1>
-        <h2>ROL DE TURNOS DE ENFERMERÍA - ${monthTitle}</h2>
-        <div style="font-size: 8px; margin-top: 4px; text-align: center; color: #444;">
-          <strong>Horarios Oficiales:</strong> Matutino 7am a 13pm (6h) &bull; Vespertino 13pm a 19pm (6h) &bull; Nocturno 19pm a 7am (12h) &bull; Mixto 7am a 19pm (12h) &bull; 8 Horas 7am a 16pm (8h) &bull; 18 Horas 7pm a 13pm (18h) &bull; 24 Horas 7am a 7am (24h)
+        <div class="header-left">
+          <img class="header-logo" src="${headerLogoSrc}" alt="Logo Hospital Multimédica">
+          <div class="header-title">
+            <h1>${(clinic.name || 'HOSPITAL MULTIMÉDICA SAYAXCHÉ, PETÉN').toUpperCase()}</h1>
+            <h2>ROL OFICIAL DE TURNOS DE ENFERMERÍA &mdash; ${monthTitle}</h2>
+          </div>
+        </div>
+        <div class="header-meta">
+          <div><strong>Estado:</strong> <span style="color: #16a34a; font-weight: 800;">${rosterObj.status || 'Publicado'}</span></div>
+          <div><strong>Personal Operativo:</strong> ${cleanStaff.length} Enfermeros/as</div>
+          <div><strong>Fecha de Impresión:</strong> ${printedDate}</div>
         </div>
       </div>
 
-      <table>
+      <div class="legend-bar">
+        <div class="legend-group">
+          <strong style="color: #334155; font-size: 7.5px; margin-right: 2px;">Códigos Oficiales:</strong>
+          <span class="legend-pill" style="background: #0284c7;">M: 07-13h (6h)</span>
+          <span class="legend-pill" style="background: #16a34a;">T: 13-19h (6h)</span>
+          <span class="legend-pill" style="background: #dc2626;">N: 19-07h (12h)</span>
+          <span class="legend-pill" style="background: #0891b2;">MX: 07-19h (12h)</span>
+          <span class="legend-pill" style="background: #6366f1;">8H: 07-16h (8h)</span>
+          <span class="legend-pill" style="background: #ca8a04;">18H: 19-13h (18h)</span>
+          <span class="legend-pill" style="background: #ea580c;">24H: 07-07h (24h)</span>
+          <span class="legend-pill" style="background: #64748b;">L: Libre</span>
+          <span class="legend-pill" style="background: #db2777;">P: Permiso</span>
+        </div>
+        <div class="legend-group" style="font-size: 7.2px; color: #334155;">
+          <span style="background: #fef3c7; border: 1px solid #d97706; padding: 1px 4px; border-radius: 3px; font-weight: 700; color: #92400e;">S/D Fin de Semana</span>
+          <span style="border: 1.5px solid #0284c7; padding: 1px 4px; border-radius: 3px; font-weight: 700; color: #0369a1;">🔄 Cambio Autorizado</span>
+          <span style="border: 1.5px solid #f59e0b; padding: 1px 4px; border-radius: 3px; font-weight: 700; color: #b45309;">⏳ Pendiente</span>
+        </div>
+      </div>
+
+      <div class="jefatura-banner">
+        <div>👑 <strong>Jefatura del Departamento:</strong> Vanessa Morales (Horario Administrativo Diurno 8h / Supervisión General &mdash; Fuera del Rol Asistencial).</div>
+        <div style="font-weight: 700; color: #4338ca;">Rol Rotativo: ${cleanStaff.length} Colaboradores de Enfermería</div>
+      </div>
+
+      <table class="roster-print-table">
         <thead>
           <tr>
-            <th class="name-col" rowspan="2" style="width: 130px;">NOMBRES</th>
-            <th class="name-col" rowspan="2" style="width: 100px;">ROL</th>
+            <th class="th-dark" style="text-align: left; padding-left: 5px; min-width: 135px;">NOMBRES</th>
+            <th class="th-dark" style="text-align: left; padding-left: 5px; min-width: 95px;">CARGO</th>
             ${Array.from({ length: totalDays }, (_, i) => {
               const d = i + 1;
               const isWeekend = ([0, 6].includes(new Date(yearNum, monthNum, d).getDay()));
-              return `<th class="${isWeekend ? 'weekend' : ''}">${d}</th>`;
+              return `<th class="${isWeekend ? 'th-weekend-num' : 'th-dark'}">${d}</th>`;
             }).join('')}
-            <th>M</th><th>T</th><th>N</th><th>L</th><th>ESP</th><th>HRS</th>
+            <th class="th-subdark" style="color: #38bdf8 !important; border-left: 2px solid #475569;">M</th>
+            <th class="th-subdark" style="color: #4ade80 !important;">T</th>
+            <th class="th-subdark" style="color: #f87171 !important;">N</th>
+            <th class="th-subdark" style="color: #cbd5e1 !important;">L</th>
+            <th class="th-subdark" style="color: #fbbf24 !important;">ESP</th>
+            <th class="th-subdark" style="color: #c4b5fd !important;">HRS</th>
           </tr>
           <tr>
+            <th class="th-subdark" style="text-align: left; padding-left: 5px; color: #38bdf8 !important; font-size: 7px;">ROL MENSUAL</th>
+            <th class="th-subdark" style="text-align: left; padding-left: 5px; color: #cbd5e1 !important; font-size: 7px;">JORNADA</th>
             ${Array.from({ length: totalDays }, (_, i) => {
               const d = i + 1;
               const dayOfWeek = new Date(yearNum, monthNum, d).getDay();
               const isWeekend = ([0, 6].includes(dayOfWeek));
-              return `<th class="${isWeekend ? 'weekend' : ''}">${dayLetters[dayOfWeek]}</th>`;
+              return `<th class="${isWeekend ? 'th-weekend-day' : 'th-subdark'}">${dayLetters[dayOfWeek]}</th>`;
             }).join('')}
-            <th colspan="6">TOTALES</th>
+            <th colspan="6" class="th-dark" style="font-size: 6.8px; color: #cbd5e1 !important; border-left: 2px solid #475569;">TOTALES Y EQUIDAD</th>
           </tr>
         </thead>
         <tbody>
-          ${rosterStaff.map(emp => {
-            const sched = rosterObj.schedule[emp.name] || {};
-            const curMonthKey = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}`;
+          ${cleanStaff.map(emp => {
+            const sched = rosterObj.schedule?.[emp.name] || {};
             const exitInfo = getEmployeeExitInfo(emp, curMonthKey, state);
             const isExitMonth = (exitInfo.exitMonth === curMonthKey && exitInfo.exitDay !== null);
             const exitDay = isExitMonth ? exitInfo.exitDay : null;
 
-            let cM=0, cT=0, cN=0, cL=0, cEsp=0, h=0;
-            for (let d=1; d<=totalDays; d++) {
+            let cM = 0, cT = 0, cN = 0, cL = 0, cEsp = 0, h = 0;
+            for (let d = 1; d <= totalDays; d++) {
               if (exitDay !== null && d > exitDay) continue;
               const s = sched[d] || 'L';
-              if (s==='M') { cM++; h+=6; }
-              else if (s==='T') { cT++; h+=6; }
-              else if (s==='N') { cN++; h+=12; }
-              else if (s==='L') { cL++; }
-              else if (s==='MX' || s==='M/T') { cM++; cT++; h+=12; }
-              else if (s==='8H' || s==='D') { h+=8; }
-              else if (s==='18H') { cEsp++; h+=18; }
-              else if (s==='24H') { cEsp++; h+=24; }
+              if (s === 'M') { cM++; h += 6; }
+              else if (s === 'T') { cT++; h += 6; }
+              else if (s === 'N') { cN++; h += 12; }
+              else if (s === 'L') { cL++; }
+              else if (s === 'MX' || s === 'M/T') { cM++; cT++; h += 12; }
+              else if (s === '8H' || s === 'D') { h += 8; }
+              else if (s === '18H') { cEsp++; h += 18; }
+              else if (s === '24H') { cEsp++; h += 24; }
             }
+
             return `
               <tr>
-                <td class="name-col">${emp.name} ${exitDay !== null ? `<span style="color: #dc2626; font-size: 7px;">(BAJA ${exitInfo.exitDate})</span>` : ''}</td>
-                <td class="name-col" style="font-size: 7.5px;">${emp.position || emp.role || 'Enfermero/a'}</td>
+                <td class="name-col">
+                  ${emp.name}
+                  ${exitDay !== null ? `<span style="background: #991b1b; color: #fecaca; padding: 1px 3px; border-radius: 3px; font-size: 6.2px; margin-left: 3px;">BAJA ${exitInfo.exitDate.substring(5)}</span>` : ''}
+                </td>
+                <td class="cargo-col">${emp.position || emp.role || 'ENFERMERO/A'}</td>
                 ${Array.from({ length: totalDays }, (_, i) => {
                   const d = i + 1;
                   const isWeekend = ([0, 6].includes(new Date(yearNum, monthNum, d).getDay()));
                   if (exitDay !== null && d > exitDay) {
-                    return `<td style="color: #dc2626; font-weight: bold; font-size: 7px; background: #fee2e2;">BAJA</td>`;
+                    return `<td class="baja-cell">BAJA</td>`;
                   }
                   const s = sched[d] || 'L';
-                  const curMonthKey = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}`;
-                  const monthChangesList = (state.administracion_enfermeria_cambios || []).filter(c => {
-                    if (!c || c.status !== 'Autorizado') return false;
-                    const cMonth = c.month || (c.date ? c.date.substring(0, 7) : '');
-                    return cMonth === curMonthKey || (c.date && c.date.startsWith(curMonthKey));
+                  const shiftDef = SHIFT_TYPES[s] || SHIFT_TYPES['L'];
+                  const prevShift = sched[d - 1];
+                  const hasFatigueAlert = (prevShift === 'N' && (s === 'M' || s === '18H' || s === '24H'));
+
+                  const coveringChange = authorizedChanges.find(c => {
+                    const cDay = parseInt((c.date || '').split('-')[2], 10);
+                    return cDay === d && isSameNursingPerson(c.replacementEmpName, emp.name);
                   });
-                  const isChanged = monthChangesList.some(c => {
-                    const dNum = parseInt((c.date || '').split('-')[2], 10);
-                    return dNum === d && (isSameNursingPerson(c.replacementEmpName, emp.name) || isSameNursingPerson(c.originalEmpName, emp.name));
+                  const coveredChange = authorizedChanges.find(c => {
+                    const cDay = parseInt((c.date || '').split('-')[2], 10);
+                    return cDay === d && isSameNursingPerson(c.originalEmpName, emp.name);
                   });
-                  return `<td class="${isWeekend ? 'weekend' : ''}" style="${isChanged ? 'font-weight: bold; background: #e0f2fe;' : ''}">${s}${isChanged ? '*' : ''}</td>`;
+                  const pendingChange = pendingChanges.find(c => {
+                    const cDay = parseInt((c.date || '').split('-')[2], 10);
+                    return cDay === d && (isSameNursingPerson(c.replacementEmpName, emp.name) || isSameNursingPerson(c.originalEmpName, emp.name));
+                  });
+
+                  const cellClasses = [isWeekend ? 'cell-weekend' : 'cell-weekday'];
+                  let markIcon = '';
+                  if (coveringChange) {
+                    cellClasses.push('cell-covering');
+                    markIcon = '<span style="font-size: 6px; margin-left: 1px;">🔄</span>';
+                  } else if (coveredChange) {
+                    cellClasses.push('cell-covered');
+                    markIcon = '<span style="font-size: 6px; margin-left: 1px;">🔄</span>';
+                  } else if (pendingChange) {
+                    cellClasses.push('cell-pending');
+                    markIcon = '<span style="font-size: 6px; margin-left: 1px;">⏳</span>';
+                  }
+                  if (hasFatigueAlert) cellClasses.push('cell-fatigue');
+
+                  return `
+                    <td class="${cellClasses.join(' ')}">
+                      <span class="shift-pill" style="background: ${shiftDef.bg} !important; color: ${shiftDef.color} !important;">
+                        ${s}${markIcon}
+                      </span>
+                    </td>
+                  `;
                 }).join('')}
-                <td>${cM}</td><td>${cT}</td><td>${cN}</td><td>${cL}</td><td>${cEsp}</td><td><strong>${h}h</strong></td>
+                <td class="tot-m" style="border-left: 2px solid #475569;">${cM}</td>
+                <td class="tot-t">${cT}</td>
+                <td class="tot-n">${cN}</td>
+                <td class="tot-l">${cL}</td>
+                <td class="tot-esp">${cEsp}</td>
+                <td class="tot-hrs">${h}h</td>
               </tr>
             `;
           }).join('')}
+
+          <tr>
+            <td colspan="2" class="cov-m-label" style="border-top: 2px solid #0284c7;">🔵 Cobertura Mañana (M)</td>
+            ${Array.from({ length: totalDays }, (_, i) => {
+              const d = i + 1;
+              const count = (dailyCoverage.M[d] || 0) + (dailyCoverage['M/T'][d] || 0);
+              return `<td class="cov-m-cell ${count < 2 ? 'cov-low' : ''}" style="border-top: 2px solid #0284c7;">${count}</td>`;
+            }).join('')}
+            <td colspan="6" class="cov-note" style="border-top: 2px solid #0284c7; border-left: 2px solid #475569;">Personal Diurno</td>
+          </tr>
+
+          <tr>
+            <td colspan="2" class="cov-n-label" style="border-top: 1.5px solid #dc2626;">🔴 Cobertura Noche (N)</td>
+            ${Array.from({ length: totalDays }, (_, i) => {
+              const d = i + 1;
+              const count = (dailyCoverage.N[d] || 0) + (dailyCoverage['18H'][d] || 0) + (dailyCoverage['24H'][d] || 0);
+              return `<td class="cov-n-cell ${count < 2 ? 'cov-low' : ''}" style="border-top: 1.5px solid #dc2626;">${count}</td>`;
+            }).join('')}
+            <td colspan="6" class="cov-note" style="border-top: 1.5px solid #dc2626; border-left: 2px solid #475569;">Guardia Nocturna</td>
+          </tr>
         </tbody>
       </table>
 
-      ${(() => {
-        const curMonthKey = `${yearNum}-${String(monthNum + 1).padStart(2, '0')}`;
-        const monthChangesList = (state.administracion_enfermeria_cambios || []).filter(c => {
-          if (!c || c.status !== 'Autorizado') return false;
-          const cMonth = c.month || (c.date ? c.date.substring(0, 7) : '');
-          return cMonth === curMonthKey || (c.date && c.date.startsWith(curMonthKey));
-        });
-        if (monthChangesList.length === 0) return '';
-        return `
-          <div style="margin-top: 10px; font-size: 7.5px; border-top: 1px dashed #666; padding-top: 4px; color: #333;">
-            <strong>* Anexo de Cambios de Turno Autorizados (${curMonthKey}):</strong>
-            ${monthChangesList.map(c => `
-              <span>[Boleta #${c.voucherNumber}: Día ${parseInt((c.date || '').split('-')[2], 10)} - ${c.replacementEmpName} cubre a ${c.originalEmpName} (${c.shift})]</span>
-            `).join(' &bull; ')}
+      ${authorizedChanges.length > 0 ? `
+        <div class="changes-annex">
+          <strong style="color: #0369a1;">🔄 Anexo de Cambios de Turno Autorizados (${curMonthKey}):</strong>
+          <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px;">
+            ${authorizedChanges.map(c => {
+              const sDef = SHIFT_TYPES[c.shift] || SHIFT_TYPES['M'];
+              return `
+                <span style="background: #ffffff; border: 1px solid #bae6fd; padding: 1px 5px; border-radius: 3px;">
+                  <strong style="color: #dc2626;">#${c.voucherNumber}</strong> Día ${parseInt((c.date || '').split('-')[2], 10)}:
+                  <strong style="color: #15803d;">${c.replacementEmpName}</strong> cubre a
+                  <strong style="color: #b91c1c;">${c.originalEmpName}</strong>
+                  <span style="background: ${sDef.bg}; color: ${sDef.color}; padding: 0px 4px; border-radius: 2px; font-weight: 800; font-size: 6.8px;">${c.shift}</span>
+                </span>
+              `;
+            }).join('')}
           </div>
-        `;
-      })()}
+        </div>
+      ` : ''}
 
       <div class="signatures">
         <div class="sign-box">
@@ -2582,12 +3009,14 @@ export function printOfficialRosterDocument(rosterObj, totalDays, yearNum, month
         </div>
         <div class="sign-box">
           DIRECCIÓN MÉDICA / ADMINISTRACIÓN<br>
-          HOSPITAL PRIVADO MULTIMEDICA
+          ${(clinic.name || 'HOSPITAL MULTIMÉDICA SAYAXCHÉ, PETÉN').toUpperCase()}
         </div>
       </div>
 
       <script>
-        window.onload = function() { window.print(); };
+        window.onload = function() {
+          setTimeout(function() { window.print(); }, 250);
+        };
       </script>
     </body>
     </html>
@@ -2815,19 +3244,11 @@ export function applyPermitToRoster(permit, state, targetRoster = null) {
 
 export function getNursingEmployeesList(state) {
   const emps = state.administracion_employees || [];
-  const nursing = emps.filter(e => {
-    if (!e) return false;
-    const dept = String(e.department || '').toLowerCase();
-    const pos = String(e.position || e.role || '').toLowerCase();
-    const name = String(e.name || '').toLowerCase();
-    return dept.includes('enfermer') || pos.includes('enfermer') || pos.includes('auxiliar') || pos.includes('jefa') || name.includes('vanessa morales');
-  });
-
-  const baseList = nursing.length > 0 ? nursing : emps;
+  const nursing = emps.filter(e => isNursingDepartmentEmployee(e));
 
   // Deduplicar lista asegurando un único registro por colaborador
   const deduplicated = [];
-  baseList.forEach(e => {
+  nursing.forEach(e => {
     if (!e) return;
     const exists = deduplicated.some(d => isSameNursingPerson(d.name, e.name));
     if (!exists) {
@@ -2842,7 +3263,12 @@ export function getNursingRosterStaff(state, targetMonth) {
   // Personal asistencial rotativo que integra el Rol de Turnos (Excluye expresamente a la Jefa del Departamento)
   const staff = getNursingEmployeesList(state).filter(emp => !isEmployeeJefa(emp));
 
-  if (!targetMonth) return staff;
+  if (!targetMonth) {
+    return staff.filter(emp => {
+      const exitInfo = getEmployeeExitInfo(emp, null, state);
+      return !exitInfo.isInactive;
+    });
+  }
 
   // Ocultar a partir del mes siguiente de su salida a colaboradores dados de baja o que hayan renunciado
   const monthStart = `${targetMonth}-01`;
@@ -2850,6 +3276,9 @@ export function getNursingRosterStaff(state, targetMonth) {
     const exitInfo = getEmployeeExitInfo(emp, targetMonth, state);
     if (exitInfo.exitDate && exitInfo.exitDate < monthStart) {
       return false; // La persona ya causó baja antes de este mes, no debe aparecer en el rol
+    }
+    if (exitInfo.isInactive && !exitInfo.exitDate) {
+      return false; // Colaborador inactivo sin fecha de baja no debe figurar en el rol
     }
     return true;
   });

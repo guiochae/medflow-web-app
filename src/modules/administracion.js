@@ -1698,6 +1698,7 @@ function renderRrhhEmpleados(container, state) {
             <div class="form-group">
               <label>Departamento / Servicio *</label>
               <select id="e-department" required style="width: 100%; padding: 8px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border-color); border-radius: 4px;">
+                <option value="" disabled ${!editingEmp || !editingEmp.department ? 'selected' : ''}>-- Seleccione Departamento --</option>
                 <option value="Enfermería" ${editingEmp && editingEmp.department === 'Enfermería' ? 'selected' : ''}>Departamento de Enfermería</option>
                 <option value="Hospitalización" ${editingEmp && editingEmp.department === 'Hospitalización' ? 'selected' : ''}>Hospitalización / Encamamiento</option>
                 <option value="Emergencias" ${editingEmp && editingEmp.department === 'Emergencias' ? 'selected' : ''}>Emergencias y Observación</option>
@@ -1707,6 +1708,8 @@ function renderRrhhEmpleados(container, state) {
                 <option value="Imagenología" ${editingEmp && editingEmp.department === 'Imagenología' ? 'selected' : ''}>Imagenología y Rayos X</option>
                 <option value="Consulta Externa" ${editingEmp && editingEmp.department === 'Consulta Externa' ? 'selected' : ''}>Consulta Externa</option>
                 <option value="Administración" ${editingEmp && editingEmp.department === 'Administración' ? 'selected' : ''}>Administración y Caja</option>
+                <option value="Lavandería" ${editingEmp && editingEmp.department === 'Lavandería' ? 'selected' : ''}>Lavandería</option>
+                <option value="Limpieza y Mantenimiento" ${editingEmp && editingEmp.department === 'Limpieza y Mantenimiento' ? 'selected' : ''}>Limpieza y Mantenimiento</option>
                 <option value="Mantenimiento" ${editingEmp && editingEmp.department === 'Mantenimiento' ? 'selected' : ''}>Mantenimiento y Servicios</option>
               </select>
             </div>
