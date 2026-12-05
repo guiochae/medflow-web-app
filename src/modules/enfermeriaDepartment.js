@@ -1,5 +1,5 @@
 // src/modules/enfermeriaDepartment.js
-import { saveAppState, saveToFirestore } from '../main.js';
+import { saveAppState, saveToFirestore, saveCatalogDirectly, removeFromFirestore } from '../main.js';
 import { db, doc, setDoc } from '../firebase.js';
 import logoUrl from '../assets/logo.jpg';
 import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
@@ -1042,11 +1042,10 @@ function renderEnfermeriaRosterView(container, state) {
     btnSave.addEventListener('click', async () => {
       rosterObj.updatedAt = new Date().toISOString();
       rosterObj.status = 'Publicado';
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       
       try {
-        const docRef = doc(db, 'multimedica', `roster_${currentRosterMonth}`);
-        await setDoc(docRef, { ...rosterObj, _collectionType: 'administracion_enfermeria_roles' }, { merge: true });
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles);
       } catch (e) {
         console.warn("Aviso Firestore Roster:", e);
       }
@@ -1169,8 +1168,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
     ? (state.administracion_enfermeria_cambios || []) 
     : monthSpecificChanges;
 
-  const staff = getNursingEmployeesList(state);
-  const eligibleTurnPersonnel = staff.filter(e => !isEmployeeJefa(e));
+  const eligibleTurnPersonnel = getNursingRosterStaff(state, currentRosterMonth);
 
   // Regla 3: Conteo individual de cambios por enfermero/a en el mes seleccionado (Máx. 5 por colaborador)
   const nurseChangeStats = eligibleTurnPersonnel.map(emp => {
@@ -1364,37 +1362,26 @@ function renderEnfermeriaShiftChangesView(container, state) {
 
   container.querySelectorAll('.btn-approve-shift-change').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const changeId = btn.getAttribute('data-id');
-      const change = state.administracion_enfermeria_cambios.find(c => c.id === changeId);
+      const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (!change) return;
 
       if (!confirm(`¿Confirma autorizar el Cambio de Turno No. ${change.voucherNumber} para que ${change.replacementEmpName} cubra a ${change.originalEmpName} el día ${change.date}?`)) {
         return;
       }
 
+      btn.disabled = true;
       change.status = 'Autorizado';
       change.authorizedBy = `${currentUser?.name || 'Administrador'} (${currentUser?.role || 'Admin'})`;
       change.authorizedAt = new Date().toISOString();
 
       applyShiftChangeToRoster(change, state);
 
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_cambios', 'catalog_administracion_enfermeria_cambios', {
-          items: state.administracion_enfermeria_cambios
-        });
-        await saveToFirestore('administracion_enfermeria_cambios', change.id, change);
-
-        const monthKey = change.month || (change.date || '').substring(0, 7);
-        const updatedRoster = (state.administracion_enfermeria_roles || []).find(r => r.month === monthKey);
-        if (updatedRoster) {
-          await saveToFirestore('catalog_administracion_enfermeria_roles', 'catalog_administracion_enfermeria_roles', {
-            items: state.administracion_enfermeria_roles
-          });
-          await saveToFirestore('administracion_enfermeria_roles', updatedRoster.id || `ROSTER-${monthKey}`, updatedRoster);
-          const docRef = doc(db, 'multimedica', `roster_${monthKey}`);
-          await setDoc(docRef, { ...updatedRoster, _collectionType: 'administracion_enfermeria_roles' }, { merge: true });
-        }
+        await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
       } catch (err) {
         console.warn("Direct save error:", err);
       }
@@ -1406,24 +1393,23 @@ function renderEnfermeriaShiftChangesView(container, state) {
 
   container.querySelectorAll('.btn-reject-shift-change').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const changeId = btn.getAttribute('data-id');
-      const change = state.administracion_enfermeria_cambios.find(c => c.id === changeId);
+      const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (!change) return;
 
       const reason = prompt("Motivo del rechazo de la solicitud de cambio de turno:");
       if (reason === null) return;
 
+      btn.disabled = true;
       change.status = 'Rechazado';
       change.rejectedReason = reason;
       change.authorizedBy = `${currentUser?.name || 'Administrador'} (${currentUser?.role || 'Admin'})`;
       change.authorizedAt = new Date().toISOString();
 
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_cambios', 'catalog_administracion_enfermeria_cambios', {
-          items: state.administracion_enfermeria_cambios
-        });
-        await saveToFirestore('administracion_enfermeria_cambios', change.id, change);
+        await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
       } catch (err) {
         console.warn("Direct save error:", err);
       }
@@ -1436,7 +1422,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
   container.querySelectorAll('.btn-print-shift-voucher').forEach(btn => {
     btn.addEventListener('click', () => {
       const changeId = btn.getAttribute('data-id');
-      const change = state.administracion_enfermeria_cambios.find(c => c.id === changeId);
+      const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (change) {
         printShiftChangeVoucher(change, state);
       }
@@ -1447,7 +1433,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
   container.querySelectorAll('.btn-edit-shift-change').forEach(btn => {
     btn.addEventListener('click', () => {
       const changeId = btn.getAttribute('data-id');
-      const change = (state.administracion_enfermeria_cambios || []).find(c => c.id === changeId);
+      const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (change) {
         openEditShiftChangeModal(change, state, () => {
           renderEnfermeriaShiftChangesView(container, state);
@@ -1456,49 +1442,52 @@ function renderEnfermeriaShiftChangesView(container, state) {
     });
   });
 
-  // Atribución de Enfermero / Admin: Eliminar cambio de turno (incluso si ya fue aprobado)
+  // Atribución de Enfermero / Admin: Eliminar cambio de turno (incluso si ya fue aprobado o rechazado)
   container.querySelectorAll('.btn-delete-shift-change').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const changeId = btn.getAttribute('data-id');
-      const change = (state.administracion_enfermeria_cambios || []).find(c => c.id === changeId);
+      const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (!change) return;
 
       const isApproved = change.status === 'Autorizado' || change.appliedToRoster;
       const confirmMsg = isApproved
         ? `⚠️ ATENCIÓN: La Boleta No. ${change.voucherNumber} se encuentra APROBADA.\n\n¿Desea eliminarla permanentemente? El turno asignado se revertirá de inmediato en el Rol de Turnos mensual tanto para ${change.originalEmpName} como para ${change.replacementEmpName}.`
-        : `¿Está seguro de eliminar permanentemente la Boleta de Cambio de Turno No. ${change.voucherNumber}?`;
+        : `¿Está seguro de eliminar permanentemente la Boleta de Cambio de Turno No. ${change.voucherNumber} (${change.status || 'Pendiente'})?`;
 
       if (!confirm(confirmMsg)) return;
 
-      // Revertir del Roster si estaba aprobado o aplicado
+      btn.disabled = true;
+
+      // 1. Revertir del Roster si estaba aprobado o aplicado
       if (isApproved) {
         revertShiftChangeFromRoster(change, state);
       }
 
-      state.administracion_enfermeria_cambios = (state.administracion_enfermeria_cambios || []).filter(c => c.id !== changeId);
+      // 2. Eliminar de la lista en memoria
+      state.administracion_enfermeria_cambios = (state.administracion_enfermeria_cambios || []).filter(c => String(c.id) !== String(changeId));
 
-      await saveAppState(state);
+      // 3. Persistir inmediatamente en memoria compartida, caché local y Firestore consolidado
+      await saveAppState(state, { immediate: true });
 
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_cambios', 'catalog_administracion_enfermeria_cambios', {
-          items: state.administracion_enfermeria_cambios
-        });
+        await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
+        // Purgar cualquier documento individual heredado en Firestore para evitar que resucite
+        await removeFromFirestore('administracion_enfermeria_cambios', changeId).catch(() => {});
 
-        const monthKey = change.month || (change.date || '').substring(0, 7);
-        const updatedRoster = (state.administracion_enfermeria_roles || []).find(r => r.month === monthKey);
-        if (updatedRoster) {
-          await saveToFirestore('catalog_administracion_enfermeria_roles', 'catalog_administracion_enfermeria_roles', {
-            items: state.administracion_enfermeria_roles
-          });
-          await saveToFirestore('administracion_enfermeria_roles', updatedRoster.id || `ROSTER-${monthKey}`, updatedRoster);
-          const docRef = doc(db, 'multimedica', `roster_${monthKey}`);
-          await setDoc(docRef, { ...updatedRoster, _collectionType: 'administracion_enfermeria_roles' }, { merge: true });
+        if (isApproved) {
+          const monthKey = change.month || (change.date || '').substring(0, 7);
+          await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+          if (monthKey) {
+            await removeFromFirestore('administracion_enfermeria_roles', `ROSTER-${monthKey}`).catch(() => {});
+            await removeFromFirestore('administracion_enfermeria_roles', `roster_${monthKey}`).catch(() => {});
+          }
         }
       } catch (err) {
         console.warn("Direct save error on deleting shift change:", err);
       }
 
-      alert(`🗑️ Boleta No. ${change.voucherNumber} eliminada con éxito.${isApproved ? ' Los turnos han sido revertidos en el Rol Oficial.' : ''}`);
+      alert(`🗑️ Boleta No. ${change.voucherNumber} eliminada permanentemente.${isApproved ? ' Los turnos han sido revertidos en el Rol Oficial.' : ''}`);
       renderEnfermeriaShiftChangesView(container, state);
     });
   });
@@ -1670,12 +1659,9 @@ function renderEnfermeriaPermitsView(container, state) {
       };
 
       state.administracion_enfermeria_permisos.unshift(newPermit);
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_permisos', 'catalog_administracion_enfermeria_permisos', {
-          items: state.administracion_enfermeria_permisos
-        });
-        await saveToFirestore('administracion_enfermeria_permisos', newPermit.id, newPermit);
+        await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
       } catch (fsErr) {
         console.warn("Direct save error for permit:", fsErr);
       }
@@ -1696,12 +1682,10 @@ function renderEnfermeriaPermitsView(container, state) {
 
       applyPermitToRoster(permit, state);
 
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_permisos', 'catalog_administracion_enfermeria_permisos', {
-          items: state.administracion_enfermeria_permisos
-        });
-        await saveToFirestore('administracion_enfermeria_permisos', permit.id, permit);
+        await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
       } catch (fsErr) {
         console.warn("Direct save error on permit approve:", fsErr);
       }
@@ -1720,12 +1704,9 @@ function renderEnfermeriaPermitsView(container, state) {
       permit.approvedBy = currentUser?.name || 'Administrador';
       permit.approvedAt = new Date().toISOString();
 
-      await saveAppState(state);
+      await saveAppState(state, { immediate: true });
       try {
-        await saveToFirestore('catalog_administracion_enfermeria_permisos', 'catalog_administracion_enfermeria_permisos', {
-          items: state.administracion_enfermeria_permisos
-        });
-        await saveToFirestore('administracion_enfermeria_permisos', permit.id, permit);
+        await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
       } catch (fsErr) {
         console.warn("Direct save error on permit reject:", fsErr);
       }
@@ -1960,8 +1941,10 @@ function openNewShiftChangeModal(state, onSavedCallback) {
   document.getElementById('btn-cancel-shift-change').addEventListener('click', closeFn);
 
   const form = document.getElementById('form-create-shift-change');
+  let isSubmittingNewShift = false;
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isSubmittingNewShift) return;
     const dateVal = document.getElementById('sc-date').value;
     const shiftVal = document.getElementById('sc-shift').value;
     const origEmp = document.getElementById('sc-original-emp').value;
@@ -2005,6 +1988,10 @@ function openNewShiftChangeModal(state, onSavedCallback) {
       return;
     }
 
+    isSubmittingNewShift = true;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = true;
+
     const currentUser = state.currentUser || (sessionStorage.getItem('medflow_user') ? JSON.parse(sessionStorage.getItem('medflow_user')) : null);
     const requesterLabel = currentUser?.name ? `${currentUser.name} (${currentUser.role || 'Enfermería'})` : 'Vanessa Morales (Jefa de Departamento)';
 
@@ -2033,24 +2020,12 @@ function openNewShiftChangeModal(state, onSavedCallback) {
 
     state.administracion_enfermeria_cambios.unshift(newChange);
     currentRosterMonth = monthTarget;
-    await saveAppState(state);
+    await saveAppState(state, { immediate: true });
 
     try {
-      await saveToFirestore('catalog_administracion_enfermeria_cambios', 'catalog_administracion_enfermeria_cambios', {
-        items: state.administracion_enfermeria_cambios
-      });
-      await saveToFirestore('administracion_enfermeria_cambios', newChange.id, newChange);
-
+      await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
       if (shouldAutoAuthorize) {
-        const updatedRoster = (state.administracion_enfermeria_roles || []).find(r => r.month === monthTarget);
-        if (updatedRoster) {
-          await saveToFirestore('catalog_administracion_enfermeria_roles', 'catalog_administracion_enfermeria_roles', {
-            items: state.administracion_enfermeria_roles
-          });
-          await saveToFirestore('administracion_enfermeria_roles', updatedRoster.id || `ROSTER-${monthTarget}`, updatedRoster);
-          const docRef = doc(db, 'multimedica', `roster_${monthTarget}`);
-          await setDoc(docRef, { ...updatedRoster, _collectionType: 'administracion_enfermeria_roles' }, { merge: true });
-        }
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
       }
     } catch (fsErr) {
       console.warn("Direct Firestore save error for new shift change:", fsErr);
@@ -2250,23 +2225,11 @@ export function openEditShiftChangeModal(change, state, onSavedCallback) {
       change.appliedToRoster = false;
     }
 
-    await saveAppState(state);
+    await saveAppState(state, { immediate: true });
 
     try {
-      await saveToFirestore('catalog_administracion_enfermeria_cambios', 'catalog_administracion_enfermeria_cambios', {
-        items: state.administracion_enfermeria_cambios
-      });
-      await saveToFirestore('administracion_enfermeria_cambios', change.id, change);
-
-      const updatedRoster = (state.administracion_enfermeria_roles || []).find(r => r.month === monthTarget);
-      if (updatedRoster) {
-        await saveToFirestore('catalog_administracion_enfermeria_roles', 'catalog_administracion_enfermeria_roles', {
-          items: state.administracion_enfermeria_roles
-        });
-        await saveToFirestore('administracion_enfermeria_roles', updatedRoster.id || `ROSTER-${monthTarget}`, updatedRoster);
-        const docRef = doc(db, 'multimedica', `roster_${monthTarget}`);
-        await setDoc(docRef, { ...updatedRoster, _collectionType: 'administracion_enfermeria_roles' }, { merge: true });
-      }
+      await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
+      await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
     } catch (fsErr) {
       console.warn("Direct Firestore save error for edited shift change:", fsErr);
     }

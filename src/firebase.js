@@ -665,6 +665,9 @@ export function initRealtimeFirestore(onFirstLoad) {
       let hasCatalogNominas = false;
       let hasCatalogAnticipos = false;
       let hasCatalogLiquidaciones = false;
+      let hasCatalogEnfermeriaRoles = false;
+      let hasCatalogEnfermeriaCambios = false;
+      let hasCatalogEnfermeriaPermisos = false;
 
       sortedDocs.forEach(docSnap => {
         const dId = docSnap.id;
@@ -782,14 +785,17 @@ export function initRealtimeFirestore(onFirstLoad) {
           return;
         }
         if (dId === 'catalog_administracion_enfermeria_roles') {
+          hasCatalogEnfermeriaRoles = true;
           enfermeriaRoles.push(...(dData.items || []));
           return;
         }
         if (dId === 'catalog_administracion_enfermeria_cambios') {
+          hasCatalogEnfermeriaCambios = true;
           enfermeriaCambios.push(...(dData.items || []));
           return;
         }
         if (dId === 'catalog_administracion_enfermeria_permisos') {
+          hasCatalogEnfermeriaPermisos = true;
           enfermeriaPermisos.push(...(dData.items || []));
           return;
         }
@@ -884,9 +890,27 @@ export function initRealtimeFirestore(onFirstLoad) {
         else if (type === 'administracion_activos_fijos') activosFijos.push(cleanDoc);
         else if (type === 'administracion_asistencias') asistencias.push(cleanDoc);
         else if (type === 'administracion_asistencias_audit') asistenciasAudit.push(cleanDoc);
-        else if (type === 'administracion_enfermeria_roles') enfermeriaRoles.push(cleanDoc);
-        else if (type === 'administracion_enfermeria_cambios') enfermeriaCambios.push(cleanDoc);
-        else if (type === 'administracion_enfermeria_permisos') enfermeriaPermisos.push(cleanDoc);
+        else if (type === 'administracion_enfermeria_roles') {
+          if (hasCatalogEnfermeriaRoles) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            enfermeriaRoles.push(cleanDoc);
+          }
+        }
+        else if (type === 'administracion_enfermeria_cambios') {
+          if (hasCatalogEnfermeriaCambios) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            enfermeriaCambios.push(cleanDoc);
+          }
+        }
+        else if (type === 'administracion_enfermeria_permisos') {
+          if (hasCatalogEnfermeriaPermisos) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            enfermeriaPermisos.push(cleanDoc);
+          }
+        }
         else if (type === 'external_doctors') doctors.push(cleanDoc);
         else if (type === 'accounts_payable') payables.push(cleanDoc);
         else if (type === 'clinicInfo') clinic = cleanDoc;
@@ -1016,8 +1040,8 @@ export function initRealtimeFirestore(onFirstLoad) {
           uniqueCambios.push(c);
         }
       });
-      // Respaldo de recuperación: si Firestore remoto no tiene registros pero el caché local o memoria sí tiene
-      if (uniqueCambios.length === 0) {
+      // Respaldo de recuperación: SOLO si Firestore aún no tiene el catálogo consolidado
+      if (!hasCatalogEnfermeriaCambios && uniqueCambios.length === 0) {
         try {
           const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
           const localCambios = (Array.isArray(cached.administracion_enfermeria_cambios) && cached.administracion_enfermeria_cambios.length > 0)
@@ -1048,7 +1072,7 @@ export function initRealtimeFirestore(onFirstLoad) {
           uniqueRoles.push(r);
         }
       });
-      if (uniqueRoles.length === 0) {
+      if (!hasCatalogEnfermeriaRoles && uniqueRoles.length === 0) {
         try {
           const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
           const localRoles = (Array.isArray(cached.administracion_enfermeria_roles) && cached.administracion_enfermeria_roles.length > 0)
@@ -1078,7 +1102,7 @@ export function initRealtimeFirestore(onFirstLoad) {
           uniquePermisos.push(p);
         }
       });
-      if (uniquePermisos.length === 0) {
+      if (!hasCatalogEnfermeriaPermisos && uniquePermisos.length === 0) {
         try {
           const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
           const localPerm = (Array.isArray(cached.administracion_enfermeria_permisos) && cached.administracion_enfermeria_permisos.length > 0)
@@ -1107,7 +1131,7 @@ export function initRealtimeFirestore(onFirstLoad) {
           uniqueLiquidaciones.push(l);
         }
       });
-      if (uniqueLiquidaciones.length === 0) {
+      if (!hasCatalogLiquidaciones && uniqueLiquidaciones.length === 0) {
         try {
           const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
           let directLiq = [];
@@ -1141,8 +1165,8 @@ export function initRealtimeFirestore(onFirstLoad) {
         }
       });
 
-      // Blindaje de recuperación: si Firestore remoto no tiene registros pero el caché local o memoria sí tiene
-      if (uniqueAnticipos.length === 0) {
+      // Blindaje de recuperación: SOLO si Firestore aún no tiene el catálogo consolidado
+      if (!hasCatalogAnticipos && uniqueAnticipos.length === 0) {
         try {
           const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
           let directAnt = [];
@@ -1228,6 +1252,9 @@ export function initRealtimeFirestore(onFirstLoad) {
           let hasCatalogNominasFb = false;
           let hasCatalogAnticiposFb = false;
           let hasCatalogLiquidacionesFb = false;
+          let hasCatalogEnfermeriaRolesFb = false;
+          let hasCatalogEnfermeriaCambiosFb = false;
+          let hasCatalogEnfermeriaPermisosFb = false;
 
           sortedCacheDocs.forEach(docSnap => {
             const dId = docSnap.id;
@@ -1345,14 +1372,17 @@ export function initRealtimeFirestore(onFirstLoad) {
               return;
             }
             if (dId === 'catalog_administracion_enfermeria_roles') {
+              hasCatalogEnfermeriaRolesFb = true;
               enfermeriaRoles.push(...(dData.items || []));
               return;
             }
             if (dId === 'catalog_administracion_enfermeria_cambios') {
+              hasCatalogEnfermeriaCambiosFb = true;
               enfermeriaCambios.push(...(dData.items || []));
               return;
             }
             if (dId === 'catalog_administracion_enfermeria_permisos') {
+              hasCatalogEnfermeriaPermisosFb = true;
               enfermeriaPermisos.push(...(dData.items || []));
               return;
             }
@@ -1431,9 +1461,15 @@ export function initRealtimeFirestore(onFirstLoad) {
             else if (type === 'administracion_activos_fijos') activosFijos.push(cleanDoc);
             else if (type === 'administracion_asistencias') asistencias.push(cleanDoc);
             else if (type === 'administracion_asistencias_audit') asistenciasAudit.push(cleanDoc);
-            else if (type === 'administracion_enfermeria_roles') enfermeriaRoles.push(cleanDoc);
-            else if (type === 'administracion_enfermeria_cambios') enfermeriaCambios.push(cleanDoc);
-            else if (type === 'administracion_enfermeria_permisos') enfermeriaPermisos.push(cleanDoc);
+            else if (type === 'administracion_enfermeria_roles') {
+              if (!hasCatalogEnfermeriaRolesFb) enfermeriaRoles.push(cleanDoc);
+            }
+            else if (type === 'administracion_enfermeria_cambios') {
+              if (!hasCatalogEnfermeriaCambiosFb) enfermeriaCambios.push(cleanDoc);
+            }
+            else if (type === 'administracion_enfermeria_permisos') {
+              if (!hasCatalogEnfermeriaPermisosFb) enfermeriaPermisos.push(cleanDoc);
+            }
             else if (type === 'external_doctors') doctors.push(cleanDoc);
             else if (type === 'accounts_payable') payables.push(cleanDoc);
             else if (type === 'clinicInfo') clinic = cleanDoc;
@@ -1579,7 +1615,7 @@ export function initRealtimeFirestore(onFirstLoad) {
               uniqueAnticiposFb.push(a);
             }
           });
-          if (uniqueAnticiposFb.length === 0) {
+          if (!hasCatalogAnticiposFb && uniqueAnticiposFb.length === 0) {
             try {
               const cached = JSON.parse(localStorage.getItem('medflow_firestore_cache') || '{}');
               let directAnt = [];
