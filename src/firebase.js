@@ -652,13 +652,11 @@ export function initRealtimeFirestore(onFirstLoad) {
       const payables = [];
       let clinic = null;
 
-      // Procesar primero los documentos consolidados 'catalog_*' para asegurar autoridad absoluta
+      // Procesar primero los documentos consolidados 'catalog_*_v2', luego 'catalog_*', para asegurar autoridad absoluta
       const sortedDocs = [...snapshot.docs].sort((a, b) => {
-        const aCat = a.id.startsWith('catalog_');
-        const bCat = b.id.startsWith('catalog_');
-        if (aCat && !bCat) return -1;
-        if (!aCat && bCat) return 1;
-        return 0;
+        const aRank = a.id.startsWith('catalog_') ? (a.id.endsWith('_v2') ? 0 : 1) : 2;
+        const bRank = b.id.startsWith('catalog_') ? (b.id.endsWith('_v2') ? 0 : 1) : 2;
+        return aRank - bRank;
       });
 
       let hasCatalogEmployees = false;
@@ -666,7 +664,9 @@ export function initRealtimeFirestore(onFirstLoad) {
       let hasCatalogAnticipos = false;
       let hasCatalogLiquidaciones = false;
       let hasCatalogEnfermeriaRoles = false;
+      let hasCatalogEnfermeriaRolesV2 = false;
       let hasCatalogEnfermeriaCambios = false;
+      let hasCatalogEnfermeriaCambiosV2 = false;
       let hasCatalogEnfermeriaPermisos = false;
 
       sortedDocs.forEach(docSnap => {
@@ -784,14 +784,32 @@ export function initRealtimeFirestore(onFirstLoad) {
           asistenciasAudit.push(...(dData.items || []));
           return;
         }
+        if (dId === 'catalog_administracion_enfermeria_roles_v2') {
+          hasCatalogEnfermeriaRolesV2 = true;
+          hasCatalogEnfermeriaRoles = true;
+          enfermeriaRoles.length = 0;
+          enfermeriaRoles.push(...(dData.items || []));
+          return;
+        }
         if (dId === 'catalog_administracion_enfermeria_roles') {
           hasCatalogEnfermeriaRoles = true;
-          enfermeriaRoles.push(...(dData.items || []));
+          if (!hasCatalogEnfermeriaRolesV2) {
+            enfermeriaRoles.push(...(dData.items || []));
+          }
+          return;
+        }
+        if (dId === 'catalog_administracion_enfermeria_cambios_v2') {
+          hasCatalogEnfermeriaCambiosV2 = true;
+          hasCatalogEnfermeriaCambios = true;
+          enfermeriaCambios.length = 0;
+          enfermeriaCambios.push(...(dData.items || []));
           return;
         }
         if (dId === 'catalog_administracion_enfermeria_cambios') {
           hasCatalogEnfermeriaCambios = true;
-          enfermeriaCambios.push(...(dData.items || []));
+          if (!hasCatalogEnfermeriaCambiosV2) {
+            enfermeriaCambios.push(...(dData.items || []));
+          }
           return;
         }
         if (dId === 'catalog_administracion_enfermeria_permisos') {
@@ -1241,11 +1259,9 @@ export function initRealtimeFirestore(onFirstLoad) {
           let clinic = null;
 
           const sortedCacheDocs = [...cacheSnap.docs].sort((a, b) => {
-            const aCat = a.id.startsWith('catalog_');
-            const bCat = b.id.startsWith('catalog_');
-            if (aCat && !bCat) return -1;
-            if (!aCat && bCat) return 1;
-            return 0;
+            const aRank = a.id.startsWith('catalog_') ? (a.id.endsWith('_v2') ? 0 : 1) : 2;
+            const bRank = b.id.startsWith('catalog_') ? (b.id.endsWith('_v2') ? 0 : 1) : 2;
+            return aRank - bRank;
           });
 
           let hasCatalogEmployeesFb = false;
@@ -1253,7 +1269,9 @@ export function initRealtimeFirestore(onFirstLoad) {
           let hasCatalogAnticiposFb = false;
           let hasCatalogLiquidacionesFb = false;
           let hasCatalogEnfermeriaRolesFb = false;
+          let hasCatalogEnfermeriaRolesV2Fb = false;
           let hasCatalogEnfermeriaCambiosFb = false;
+          let hasCatalogEnfermeriaCambiosV2Fb = false;
           let hasCatalogEnfermeriaPermisosFb = false;
 
           sortedCacheDocs.forEach(docSnap => {
@@ -1371,14 +1389,32 @@ export function initRealtimeFirestore(onFirstLoad) {
               asistenciasAudit.push(...(dData.items || []));
               return;
             }
+            if (dId === 'catalog_administracion_enfermeria_roles_v2') {
+              hasCatalogEnfermeriaRolesV2Fb = true;
+              hasCatalogEnfermeriaRolesFb = true;
+              enfermeriaRoles.length = 0;
+              enfermeriaRoles.push(...(dData.items || []));
+              return;
+            }
             if (dId === 'catalog_administracion_enfermeria_roles') {
               hasCatalogEnfermeriaRolesFb = true;
-              enfermeriaRoles.push(...(dData.items || []));
+              if (!hasCatalogEnfermeriaRolesV2Fb) {
+                enfermeriaRoles.push(...(dData.items || []));
+              }
+              return;
+            }
+            if (dId === 'catalog_administracion_enfermeria_cambios_v2') {
+              hasCatalogEnfermeriaCambiosV2Fb = true;
+              hasCatalogEnfermeriaCambiosFb = true;
+              enfermeriaCambios.length = 0;
+              enfermeriaCambios.push(...(dData.items || []));
               return;
             }
             if (dId === 'catalog_administracion_enfermeria_cambios') {
               hasCatalogEnfermeriaCambiosFb = true;
-              enfermeriaCambios.push(...(dData.items || []));
+              if (!hasCatalogEnfermeriaCambiosV2Fb) {
+                enfermeriaCambios.push(...(dData.items || []));
+              }
               return;
             }
             if (dId === 'catalog_administracion_enfermeria_permisos') {

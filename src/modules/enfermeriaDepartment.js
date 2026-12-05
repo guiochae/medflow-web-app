@@ -286,7 +286,93 @@ export function deduplicateAndSanitizeNursingStaff(state) {
     changed = true;
   }
 
+  // 3. Deduplicar solicitudes pendientes duplicadas exactamente iguales (misma boleta, fecha, turno y enfermeros)
+  if (Array.isArray(state.administracion_enfermeria_cambios) && state.administracion_enfermeria_cambios.length > 1) {
+    const seenPendingSigs = new Set();
+    const cleanedCambios = [];
+    state.administracion_enfermeria_cambios.forEach(c => {
+      if (!c) return;
+      if (c.status === 'Pendiente') {
+        const sig = [
+          String(c.voucherNumber || '').trim(),
+          String(c.date || '').trim(),
+          String(c.shift || '').trim(),
+          normalizeNursingPersonName(c.originalEmpName),
+          normalizeNursingPersonName(c.replacementEmpName)
+        ].join('|');
+        if (seenPendingSigs.has(sig)) {
+          changed = true;
+          return;
+        }
+        seenPendingSigs.add(sig);
+      }
+      cleanedCambios.push(c);
+    });
+    if (cleanedCambios.length !== state.administracion_enfermeria_cambios.length) {
+      state.administracion_enfermeria_cambios = cleanedCambios;
+    }
+  }
+
   return { changed, removedIds };
+}
+
+function showNursingToast(message, type = 'success') {
+  if (typeof document === 'undefined') return;
+  let toast = document.getElementById('nursing-floating-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'nursing-floating-toast';
+    toast.style.cssText = 'position: fixed; bottom: 24px; right: 24px; z-index: 999999; padding: 12px 18px; border-radius: 10px; font-size: 0.88rem; font-weight: 700; color: #ffffff; box-shadow: 0 12px 30px rgba(0,0,0,0.35); transition: opacity 0.25s ease, transform 0.25s ease; pointer-events: none; max-width: 420px;';
+    document.body.appendChild(toast);
+  }
+  const bg = type === 'error' ? '#dc2626' : type === 'info' ? '#0284c7' : '#16a34a';
+  toast.style.background = bg;
+  toast.textContent = message;
+  toast.style.opacity = '1';
+  toast.style.transform = 'translateY(0)';
+  if (toast._hideTimer) clearTimeout(toast._hideTimer);
+  toast._hideTimer = setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(10px)';
+  }, 2600);
+}
+
+function updateNursingPendingBadges(state) {
+  if (typeof document === 'undefined' || !state) return;
+  const cambiosBtn = document.getElementById('enf-subtab-cambios');
+  if (cambiosBtn) {
+    const pendingCount = (state.administracion_enfermeria_cambios || []).filter(c => c && c.status === 'Pendiente').length;
+    let badge = cambiosBtn.querySelector('.enf-pending-badge');
+    if (!badge) {
+      badge = cambiosBtn.querySelector('span[style*="position: absolute"]');
+    }
+    if (pendingCount > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.className = 'enf-pending-badge';
+        badge.style.cssText = 'position: absolute; top: -5px; right: -5px; background: #ef4444; color: #fff; font-size: 0.65rem; padding: 2px 6px; border-radius: 10px; font-weight: bold;';
+        cambiosBtn.appendChild(badge);
+      }
+      badge.textContent = String(pendingCount);
+    } else if (badge) {
+      badge.remove();
+    }
+  }
+  const permisosBtn = document.getElementById('enf-subtab-permisos');
+  if (permisosBtn) {
+    const pendingPerm = (state.administracion_enfermeria_permisos || []).filter(p => p && p.status === 'Pendiente').length;
+    let badge = permisosBtn.querySelector('span[style*="position: absolute"]');
+    if (pendingPerm > 0) {
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.style.cssText = 'position: absolute; top: -5px; right: -5px; background: #3b82f6; color: #fff; font-size: 0.65rem; padding: 2px 6px; border-radius: 10px; font-weight: bold;';
+        permisosBtn.appendChild(badge);
+      }
+      badge.textContent = String(pendingPerm);
+    } else if (badge) {
+      badge.remove();
+    }
+  }
 }
 
 let activeEnfSubTab = 'rol-turnos';
@@ -1027,11 +1113,12 @@ function renderEnfermeriaRosterView(container, state) {
 
   const btnAutofill = container.querySelector('#btn-roster-autofill');
   if (btnAutofill) {
-    btnAutofill.addEventListener('click', () => {
+    btnAutofill.addEventListener('click', async () => {
       if (confirm(`¿Desea autogenerar una distribución equitativa de turnos para ${currentMonthTitle}? Esto respetará los descansos reglamentarios post-guardia nocturna.`)) {
         autogenerateEquitableRoster(rosterObj, totalDays, rosterStaff, state, currentRosterMonth);
-        saveAppState(state);
-        alert(`✨ Rol optimizado y distribuido equitativamente para ${currentMonthTitle}.`);
+        await saveAppState(state, { immediate: true });
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        showNursingToast(`✨ Rol optimizado y distribuido equitativamente para ${currentMonthTitle}.`);
         renderEnfermeriaRosterView(container, state);
       }
     });
@@ -1240,9 +1327,16 @@ function renderEnfermeriaShiftChangesView(container, state) {
               Solicitudes Pendientes de Autorización (${allPendingChanges.length})
             </h3>
           </div>
-          <span style="font-size: 0.72rem; color: #fde68a; background: rgba(245, 158, 11, 0.2); padding: 3px 8px; border-radius: 4px; font-weight: bold;">
-            ${isAuthorizer ? '🛡️ Acción requerida por ti (Administrador / Médico 1)' : '🔒 En espera de firma de Administrador o Médico 1'}
-          </span>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            ${isAuthorizer && allPendingChanges.length >= 2 ? `
+              <button class="btn btn-primary btn-small" id="btn-approve-all-shift-changes" style="background: #16a34a; border-color: #16a34a; color: #fff; font-size: 0.78rem; padding: 5px 12px; font-weight: 700;">
+                ✅ Autorizar Todas (${allPendingChanges.length})
+              </button>
+            ` : ''}
+            <span style="font-size: 0.72rem; color: #b45309; background: rgba(245, 158, 11, 0.2); padding: 4px 10px; border-radius: 4px; font-weight: bold;">
+              ${isAuthorizer ? '🛡️ Acción requerida por ti (Administrador / Médico 1)' : '🔒 En espera de firma de Administrador o Médico 1'}
+            </span>
+          </div>
         </div>
 
         <div style="display: flex; flex-direction: column; gap: 10px;">
@@ -1360,6 +1454,65 @@ function renderEnfermeriaShiftChangesView(container, state) {
     });
   }
 
+  // Autorizar todas las solicitudes pendientes automáticamente en un solo clic
+  const btnApproveAll = container.querySelector('#btn-approve-all-shift-changes');
+  if (btnApproveAll) {
+    btnApproveAll.addEventListener('click', async () => {
+      if (btnApproveAll.disabled) return;
+      const pendingList = (state.administracion_enfermeria_cambios || []).filter(c => c && c.status === 'Pendiente');
+      if (pendingList.length === 0) return;
+
+      btnApproveAll.disabled = true;
+      btnApproveAll.textContent = '⏳ Autorizando...';
+
+      const nowIso = new Date().toISOString();
+      const authLabel = `${currentUser?.name || 'Administrador'} (${currentUser?.role || 'Admin'})`;
+
+      // Deduplicar antes de autorizar y aprobar todas automáticamente
+      const seenSigs = new Set();
+      const duplicateIds = new Set();
+      let authorizedCount = 0;
+
+      pendingList.forEach(c => {
+        const sig = [
+          String(c.voucherNumber || '').trim(),
+          String(c.date || '').trim(),
+          String(c.shift || '').trim(),
+          normalizeNursingPersonName(c.originalEmpName),
+          normalizeNursingPersonName(c.replacementEmpName)
+        ].join('|');
+        if (seenSigs.has(sig)) {
+          duplicateIds.add(String(c.id));
+          return;
+        }
+        seenSigs.add(sig);
+        c.status = 'Autorizado';
+        c.authorizedBy = authLabel;
+        c.authorizedAt = nowIso;
+        applyShiftChangeToRoster(c, state);
+        authorizedCount++;
+      });
+
+      if (duplicateIds.size > 0) {
+        state.administracion_enfermeria_cambios = (state.administracion_enfermeria_cambios || []).filter(c => !duplicateIds.has(String(c.id)));
+      }
+
+      // Actualizar interfaz y contadores de inmediato
+      updateNursingPendingBadges(state);
+      renderEnfermeriaShiftChangesView(container, state);
+      showNursingToast(`✅ ${authorizedCount} cambio(s) de turno autorizado(s) y aplicado(s) al Rol.`);
+
+      try {
+        await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
+        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        await saveAppState(state, { immediate: true });
+      } catch (err) {
+        console.warn("Direct save error approving all shift changes:", err);
+      }
+    });
+  }
+
+  // Autorizar automáticamente al hacer clic (sin diálogos bloqueantes)
   container.querySelectorAll('.btn-approve-shift-change').forEach(btn => {
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
@@ -1367,27 +1520,49 @@ function renderEnfermeriaShiftChangesView(container, state) {
       const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (!change) return;
 
-      if (!confirm(`¿Confirma autorizar el Cambio de Turno No. ${change.voucherNumber} para que ${change.replacementEmpName} cubra a ${change.originalEmpName} el día ${change.date}?`)) {
-        return;
-      }
-
       btn.disabled = true;
+      btn.textContent = '⏳ Autorizando...';
+
       change.status = 'Autorizado';
       change.authorizedBy = `${currentUser?.name || 'Administrador'} (${currentUser?.role || 'Admin'})`;
       change.authorizedAt = new Date().toISOString();
 
       applyShiftChangeToRoster(change, state);
 
-      await saveAppState(state, { immediate: true });
+      // Eliminar cualquier copia pendiente duplicada exacta de esta misma boleta
+      const targetSig = [
+        String(change.voucherNumber || '').trim(),
+        String(change.date || '').trim(),
+        String(change.shift || '').trim(),
+        normalizeNursingPersonName(change.originalEmpName),
+        normalizeNursingPersonName(change.replacementEmpName)
+      ].join('|');
+
+      state.administracion_enfermeria_cambios = (state.administracion_enfermeria_cambios || []).filter(c => {
+        if (!c || String(c.id) === String(changeId)) return true;
+        if (c.status !== 'Pendiente') return true;
+        const cSig = [
+          String(c.voucherNumber || '').trim(),
+          String(c.date || '').trim(),
+          String(c.shift || '').trim(),
+          normalizeNursingPersonName(c.originalEmpName),
+          normalizeNursingPersonName(c.replacementEmpName)
+        ].join('|');
+        return cSig !== targetSig;
+      });
+
+      // Reflejar inmediatamente en pantalla y actualizar insignia superior
+      updateNursingPendingBadges(state);
+      renderEnfermeriaShiftChangesView(container, state);
+      showNursingToast(`✅ Boleta No. ${change.voucherNumber} autorizada y reflejada en el Rol.`);
+
       try {
         await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        await saveAppState(state, { immediate: true });
       } catch (err) {
         console.warn("Direct save error:", err);
       }
-
-      alert(`✅ Cambio de Turno No. ${change.voucherNumber} autorizado exitosamente y reflejado en el Rol de Turnos.`);
-      renderEnfermeriaShiftChangesView(container, state);
     });
   });
 
@@ -1407,15 +1582,16 @@ function renderEnfermeriaShiftChangesView(container, state) {
       change.authorizedBy = `${currentUser?.name || 'Administrador'} (${currentUser?.role || 'Admin'})`;
       change.authorizedAt = new Date().toISOString();
 
-      await saveAppState(state, { immediate: true });
+      updateNursingPendingBadges(state);
+      renderEnfermeriaShiftChangesView(container, state);
+      showNursingToast(`❌ Solicitud No. ${change.voucherNumber} rechazada.`, 'info');
+
       try {
         await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
+        await saveAppState(state, { immediate: true });
       } catch (err) {
         console.warn("Direct save error:", err);
       }
-
-      alert(`❌ Solicitud de Cambio No. ${change.voucherNumber} rechazada.`);
-      renderEnfermeriaShiftChangesView(container, state);
     });
   });
 
@@ -1436,6 +1612,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
       const change = (state.administracion_enfermeria_cambios || []).find(c => String(c.id) === String(changeId));
       if (change) {
         openEditShiftChangeModal(change, state, () => {
+          updateNursingPendingBadges(state);
           renderEnfermeriaShiftChangesView(container, state);
         });
       }
@@ -1467,12 +1644,14 @@ function renderEnfermeriaShiftChangesView(container, state) {
       // 2. Eliminar de la lista en memoria
       state.administracion_enfermeria_cambios = (state.administracion_enfermeria_cambios || []).filter(c => String(c.id) !== String(changeId));
 
-      // 3. Persistir inmediatamente en memoria compartida, caché local y Firestore consolidado
-      await saveAppState(state, { immediate: true });
+      // 3. Actualizar interfaz inmediatamente
+      updateNursingPendingBadges(state);
+      renderEnfermeriaShiftChangesView(container, state);
+      showNursingToast(`🗑️ Boleta No. ${change.voucherNumber} eliminada permanentemente.`, 'info');
 
+      // 4. Persistir inmediatamente en Firestore consolidado (_v2 + espejo) y purgar documentos heredados
       try {
         await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
-        // Purgar cualquier documento individual heredado en Firestore para evitar que resucite
         await removeFromFirestore('administracion_enfermeria_cambios', changeId).catch(() => {});
 
         if (isApproved) {
@@ -1483,12 +1662,10 @@ function renderEnfermeriaShiftChangesView(container, state) {
             await removeFromFirestore('administracion_enfermeria_roles', `roster_${monthKey}`).catch(() => {});
           }
         }
+        await saveAppState(state, { immediate: true });
       } catch (err) {
         console.warn("Direct save error on deleting shift change:", err);
       }
-
-      alert(`🗑️ Boleta No. ${change.voucherNumber} eliminada permanentemente.${isApproved ? ' Los turnos han sido revertidos en el Rol Oficial.' : ''}`);
-      renderEnfermeriaShiftChangesView(container, state);
     });
   });
 }

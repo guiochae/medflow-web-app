@@ -379,7 +379,10 @@ export async function saveAppState(state, options = {}) {
   saveStateToLocalCache(true);
 
   if (options && options.immediate) {
-    if (_saveAppStateTimeout) clearTimeout(_saveAppStateTimeout);
+    if (_saveAppStateTimeout) {
+      clearTimeout(_saveAppStateTimeout);
+      _saveAppStateTimeout = null;
+    }
     try {
       await executeSaveAppStateBatch(state);
     } catch (err) {
@@ -393,6 +396,7 @@ export async function saveAppState(state, options = {}) {
 
   return new Promise((resolve) => {
     _saveAppStateTimeout = setTimeout(async () => {
+      _saveAppStateTimeout = null;
       try {
         await executeSaveAppStateBatch(state);
       } catch (err) {
@@ -420,8 +424,13 @@ async function executeSaveAppStateBatch(state) {
       const prevList = lastSyncedState && lastSyncedState[catalogName];
       const hasChanged = !prevList || prevList.length !== currentList.length || JSON.stringify(prevList) !== JSON.stringify(currentList);
       if (hasChanged) {
+        const cleanItems = JSON.parse(JSON.stringify(currentList));
+        if (catalogName === 'administracion_enfermeria_cambios' || catalogName === 'administracion_enfermeria_roles') {
+          const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
+          batch.set(v2Ref, { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() });
+        }
         const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
-        batch.set(docRef, { _collectionType: `catalog_${catalogName}`, items: currentList });
+        batch.set(docRef, { _collectionType: `catalog_${catalogName}`, items: cleanItems });
         hasWrites = true;
       }
     }
@@ -527,8 +536,20 @@ async function executeSaveAppStateBatch(state) {
 export async function saveCatalogDirectly(catalogName, items) {
   try {
     if (!catalogName || !items || !Array.isArray(items)) return false;
+    const cleanItems = JSON.parse(JSON.stringify(items));
+
+    // Sincronizar memoria local, caché local y línea base antes del envío para evitar sobrescrituras por snapshots
+    firestoreState[catalogName] = cleanItems;
+    if (!lastSyncedState) lastSyncedState = {};
+    lastSyncedState[catalogName] = JSON.parse(JSON.stringify(cleanItems));
+    saveStateToLocalCache(true);
+
+    if (catalogName === 'administracion_enfermeria_cambios' || catalogName === 'administracion_enfermeria_roles') {
+      const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
+      await setDoc(v2Ref, { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() });
+    }
     const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
-    await setDoc(docRef, { _collectionType: `catalog_${catalogName}`, items: items });
+    await setDoc(docRef, { _collectionType: `catalog_${catalogName}`, items: cleanItems });
     console.log(`[Firestore] Catálogo catalog_${catalogName} guardado directamente con éxito.`);
     return true;
   } catch (err) {
@@ -1165,6 +1186,11 @@ document.addEventListener('DOMContentLoaded', () => {
     // Suscribir render a cambios en tiempo real
     subscribeToStateUpdates((updatedState) => {
       backfillEmployeeCodes(updatedState);
+      if (!_saveAppStateTimeout) {
+        try {
+          lastSyncedState = JSON.parse(JSON.stringify(updatedState));
+        } catch (e) {}
+      }
       const loggedUser = sessionStorage.getItem('medflow_logged_user');
       let isValidSession = false;
       if (loggedUser) {
