@@ -1671,7 +1671,19 @@ function renderEnfermeriaShiftChangesView(container, state) {
 }
 
 function renderEnfermeriaPermitsView(container, state) {
-  const currentUser = state.currentUser;
+  let currentUser = state.currentUser;
+  if (!currentUser) {
+    try {
+      const raw = sessionStorage.getItem('medflow_logged_user') || sessionStorage.getItem('medflow_user');
+      if (raw) currentUser = JSON.parse(raw);
+    } catch (e) {}
+  }
+  const isAuthorizer = isUserShiftAuthorizer(currentUser);
+  const canManage = canUserManageShiftChanges(currentUser);
+  state.administracion_enfermeria_permisos = Array.isArray(state.administracion_enfermeria_permisos)
+    ? state.administracion_enfermeria_permisos
+    : [];
+
   const eligibleStaff = getNursingEmployeesList(state).filter(e => {
     const exitInfo = getEmployeeExitInfo(e, null, state);
     return !exitInfo.isInactive;
@@ -1787,16 +1799,21 @@ function renderEnfermeriaPermitsView(container, state) {
                     </span>
                     <div style="display: flex; gap: 6px;">
                       ${p.status === 'Pendiente' ? `
-                        <button class="btn btn-primary btn-small btn-approve-permit" data-id="${p.id}" ${!isAuthorizer ? 'disabled' : ''} style="padding: 2px 8px; font-size: 0.7rem; background: #16a34a;">
-                          Aprobar
+                        <button class="btn btn-primary btn-small btn-approve-permit" data-id="${p.id}" ${!isAuthorizer ? 'disabled title="Requiere ser Administrador o Médico 1"' : ''} style="padding: 2px 8px; font-size: 0.7rem; background: #16a34a;">
+                          ✅ Aprobar
                         </button>
-                        <button class="btn btn-danger btn-small btn-reject-permit" data-id="${p.id}" ${!isAuthorizer ? 'disabled' : ''} style="padding: 2px 8px; font-size: 0.7rem;">
-                          Rechazar
+                        <button class="btn btn-danger btn-small btn-reject-permit" data-id="${p.id}" ${!isAuthorizer ? 'disabled title="Requiere ser Administrador o Médico 1"' : ''} style="padding: 2px 8px; font-size: 0.7rem;">
+                          ❌ Rechazar
                         </button>
                       ` : ''}
                       <button class="btn btn-secondary btn-small btn-print-permit" data-id="${p.id}" style="padding: 2px 8px; font-size: 0.7rem;">
                         🖨️ Boleta
                       </button>
+                      ${(canManage || isAuthorizer) ? `
+                        <button class="btn btn-danger btn-small btn-delete-permit" data-id="${p.id}" style="padding: 2px 8px; font-size: 0.7rem; background: rgba(239, 68, 68, 0.2); border: 1px solid #ef4444; color: #f87171;">
+                          🗑️
+                        </button>
+                      ` : ''}
                     </div>
                   </div>
                 </div>
@@ -1811,8 +1828,11 @@ function renderEnfermeriaPermitsView(container, state) {
 
   const form = container.querySelector('#form-nursing-permit');
   if (form) {
+    let isSubmittingPermit = false;
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (isSubmittingPermit) return;
+
       const empName = container.querySelector('#permit-emp-name').value;
       const type = container.querySelector('#permit-type').value;
       const dateStart = container.querySelector('#permit-date-start').value;
@@ -1821,12 +1841,28 @@ function renderEnfermeriaPermitsView(container, state) {
       const hours = container.querySelector('#permit-hours').value;
       const notes = container.querySelector('#permit-notes').value;
 
+      if (!empName) {
+        alert("Por favor seleccione un colaborador.");
+        return;
+      }
+      if (dateEnd && dateStart && dateEnd < dateStart) {
+        alert("⚠️ La Fecha Fin no puede ser anterior a la Fecha Inicio.");
+        return;
+      }
+
+      isSubmittingPermit = true;
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = '⏳ Guardando permiso...';
+      }
+
       const newPermit = {
         id: `PERMIT-${Date.now()}`,
         empName: empName,
         type: type,
         dateStart: dateStart,
-        dateEnd: dateEnd,
+        dateEnd: dateEnd || dateStart,
         withPay: withPay,
         hours: hours,
         notes: notes,
@@ -1836,66 +1872,103 @@ function renderEnfermeriaPermitsView(container, state) {
       };
 
       state.administracion_enfermeria_permisos.unshift(newPermit);
-      await saveAppState(state, { immediate: true });
+      updateNursingPendingBadges(state);
+      renderEnfermeriaPermitsView(container, state);
+      showNursingToast(`✅ Permiso para ${empName} registrado correctamente.`);
+
       try {
         await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
+        await saveAppState(state, { immediate: true });
       } catch (fsErr) {
         console.warn("Direct save error for permit:", fsErr);
       }
-      alert(`✅ Solicitud de permiso para ${empName} registrada correctamente.`);
-      renderEnfermeriaPermitsView(container, state);
     });
   }
 
   container.querySelectorAll('.btn-approve-permit').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const pId = btn.getAttribute('data-id');
-      const permit = state.administracion_enfermeria_permisos.find(x => x.id === pId);
+      const permit = state.administracion_enfermeria_permisos.find(x => String(x.id) === String(pId));
       if (!permit) return;
 
+      btn.disabled = true;
       permit.status = 'Aprobado';
       permit.approvedBy = currentUser?.name || 'Administrador';
       permit.approvedAt = new Date().toISOString();
 
       applyPermitToRoster(permit, state);
 
-      await saveAppState(state, { immediate: true });
+      updateNursingPendingBadges(state);
+      renderEnfermeriaPermitsView(container, state);
+      showNursingToast(`✅ Permiso para ${permit.empName} aprobado y aplicado al Rol.`);
+
       try {
         await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        await saveAppState(state, { immediate: true });
       } catch (fsErr) {
         console.warn("Direct save error on permit approve:", fsErr);
       }
-      alert(`✅ Permiso para ${permit.empName} aprobado y reflejado en el Rol de Turnos.`);
-      renderEnfermeriaPermitsView(container, state);
     });
   });
 
   container.querySelectorAll('.btn-reject-permit').forEach(btn => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const pId = btn.getAttribute('data-id');
-      const permit = state.administracion_enfermeria_permisos.find(x => x.id === pId);
+      const permit = state.administracion_enfermeria_permisos.find(x => String(x.id) === String(pId));
       if (!permit) return;
 
+      btn.disabled = true;
       permit.status = 'Rechazado';
       permit.approvedBy = currentUser?.name || 'Administrador';
       permit.approvedAt = new Date().toISOString();
 
-      await saveAppState(state, { immediate: true });
+      updateNursingPendingBadges(state);
+      renderEnfermeriaPermitsView(container, state);
+      showNursingToast(`❌ Permiso para ${permit.empName} rechazado.`, 'info');
+
       try {
         await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
+        await saveAppState(state, { immediate: true });
       } catch (fsErr) {
         console.warn("Direct save error on permit reject:", fsErr);
       }
-      alert(`❌ Permiso rechazado.`);
+    });
+  });
+
+  container.querySelectorAll('.btn-delete-permit').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const pId = btn.getAttribute('data-id');
+      const permit = state.administracion_enfermeria_permisos.find(x => String(x.id) === String(pId));
+      if (!permit) return;
+
+      if (!confirm(`¿Desea eliminar permanentemente el permiso de ${permit.empName} (${permit.dateStart} al ${permit.dateEnd})?`)) {
+        return;
+      }
+
+      btn.disabled = true;
+      state.administracion_enfermeria_permisos = state.administracion_enfermeria_permisos.filter(x => String(x.id) !== String(pId));
+      updateNursingPendingBadges(state);
       renderEnfermeriaPermitsView(container, state);
+      showNursingToast(`🗑️ Permiso eliminado permanentemente.`, 'info');
+
+      try {
+        await saveCatalogDirectly('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
+        await removeFromFirestore('administracion_enfermeria_permisos', pId).catch(() => {});
+        await saveAppState(state, { immediate: true });
+      } catch (fsErr) {
+        console.warn("Direct save error on permit delete:", fsErr);
+      }
     });
   });
 
   container.querySelectorAll('.btn-print-permit').forEach(btn => {
     btn.addEventListener('click', () => {
       const pId = btn.getAttribute('data-id');
-      const permit = state.administracion_enfermeria_permisos.find(x => x.id === pId);
+      const permit = state.administracion_enfermeria_permisos.find(x => String(x.id) === String(pId));
       if (permit) {
         printPermitDocument(permit, state);
       }
