@@ -727,10 +727,11 @@ export function renderConfiguracion(container) {
             // Purgar de Firestore
             await purgeCollectionFromFirestore(activeCatalogType);
 
-            // Purgar localmente
+            // Purgar localmente y en catálogo consolidado (incluyendo _v2)
             const stateObj = getAppState();
             stateObj[activeCatalogType] = [];
-            await saveAppState(stateObj);
+            await saveCatalogDirectly(activeCatalogType, []);
+            await saveAppState(stateObj, { immediate: true });
 
             alert(`🗑️ El catálogo de "${catalogLabel}" ha sido vaciado completamente.`);
             openCatalogConfig(activeCatalogType);
@@ -825,8 +826,9 @@ export function renderConfiguracion(container) {
       const id = deleteBtn.getAttribute('data-id');
       const stateObj = getAppState();
       stateObj[activeCatalogType] = stateObj[activeCatalogType].filter(x => x.id !== id);
-      removeFromFirestore(activeCatalogType, id);
-      saveAppState(stateObj);
+      removeFromFirestore(activeCatalogType, id).catch(() => {});
+      saveCatalogDirectly(activeCatalogType, stateObj[activeCatalogType]);
+      saveAppState(stateObj, { immediate: true });
       renderCatalogTable();
       return;
     }
@@ -900,7 +902,7 @@ export function renderConfiguracion(container) {
   });
 
   // 2. Submit events
-  container.addEventListener('submit', (e) => {
+  container.addEventListener('submit', async (e) => {
     // Clinic details form submit
     if (e.target && e.target.id === 'clinic-info-form') {
       e.preventDefault();
@@ -1053,12 +1055,33 @@ export function renderConfiguracion(container) {
         itemObj.salesPresentations = salesPresentations;
         itemObj.price = topPres ? topPres.price : purchasePrice;
         itemObj.precio_unitario = calculatedUnitPrice;
+        itemObj.updatedAt = new Date().toISOString();
 
-        saveAppState(appState);
-        saveCatalogDirectly('medications', appState.medications);
+        const submitBtn = e.target.querySelector('button[type="submit"]');
+        const prevBtnText = submitBtn ? submitBtn.textContent : '';
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.textContent = '⏳ Guardando en la nube...';
+        }
+
+        let cloudSynced = false;
+        try {
+          cloudSynced = await saveCatalogDirectly('medications', appState.medications);
+          await saveAppState(appState, { immediate: true });
+        } finally {
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = prevBtnText || 'Guardar';
+          }
+        }
+
         renderCatalogTable();
         resetPharmacyForm();
-        alert("Medicamento guardado exitosamente en el catálogo.");
+        if (cloudSynced) {
+          alert("✅ Medicamento guardado y sincronizado en tiempo real en la nube para todos los usuarios.");
+        } else {
+          alert("⚠️ Guardado localmente, pero no se pudo confirmar la sincronización en la nube. Verifica tu conexión a internet e intenta guardar nuevamente.");
+        }
         return;
       }
 
@@ -1099,12 +1122,29 @@ export function renderConfiguracion(container) {
         itemObj.description = document.getElementById('c-spec-description').value;
       }
 
-      saveAppState(appState);
+      const stdSubmitBtn = e.target.querySelector('button[type="submit"]');
+      const prevStdText = stdSubmitBtn ? stdSubmitBtn.textContent : '';
+      if (stdSubmitBtn) {
+        stdSubmitBtn.disabled = true;
+        stdSubmitBtn.textContent = '⏳ Guardando...';
+      }
+      let stdSynced = false;
+      try {
+        stdSynced = await saveCatalogDirectly(activeCatalogType, appState[activeCatalogType]);
+        await saveAppState(appState, { immediate: true });
+      } finally {
+        if (stdSubmitBtn) {
+          stdSubmitBtn.disabled = false;
+          stdSubmitBtn.textContent = prevStdText || 'Guardar';
+        }
+      }
       renderCatalogTable();
       e.target.reset();
       document.getElementById('config-item-id').value = '';
       document.getElementById('config-form-title').textContent = "Agregar Nuevo Item";
-      alert("Elemento guardado exitosamente en el catálogo.");
+      alert(stdSynced
+        ? "✅ Elemento guardado y sincronizado en la nube para todos los usuarios."
+        : "⚠️ Guardado localmente, pero falló la sincronización inmediata en la nube. Verifique su conexión.");
       return;
     }
   });
@@ -1120,7 +1160,8 @@ export function renderConfiguracion(container) {
       const item = list.find(x => x.id === id);
       if (item) {
         item.price = newPrice;
-        saveAppState(appState);
+        saveCatalogDirectly(activeCatalogType, appState[activeCatalogType]);
+        saveAppState(appState, { immediate: true });
       }
       return;
     }
@@ -2044,6 +2085,22 @@ function openCatalogConfig(type) {
   renderCatalogTable();
 }
 
+// Sincronización en tiempo real del catálogo de medicamentos cuando otro usuario guarda cambios en la nube
+if (typeof window !== 'undefined' && !window._configMedicationsSyncListenerAttached) {
+  window._configMedicationsSyncListenerAttached = true;
+  window.addEventListener('medications-changed', () => {
+    const modal = document.getElementById('config-catalog-modal');
+    if (!modal || modal.style.display === 'none' || activeCatalogType !== 'medications') return;
+    const currentEditingId = document.getElementById('config-item-id')?.value || '';
+    const activeEl = document.activeElement;
+    const isEditingPriceInTable = activeEl && activeEl.classList && activeEl.classList.contains('catalog-price-input');
+    populateMedicationSearchDropdown(currentEditingId);
+    if (!isEditingPriceInTable) {
+      renderCatalogTable();
+    }
+  });
+}
+
 function renderCatalogTable() {
   const configTableHead = document.querySelector('#config-catalog-modal table thead');
   const configTableBody = document.getElementById('config-catalog-table-body');
@@ -2385,9 +2442,10 @@ function processImportedRows(rows) {
     count++;
   }
 
-  // Guardar estado
+  // Guardar estado inmediatamente en catálogo consolidado (incluyendo _v2 para medicamentos)
   appState[activeCatalogType] = catalog;
-  saveAppState(appState);
+  saveCatalogDirectly(activeCatalogType, appState[activeCatalogType]);
+  saveAppState(appState, { immediate: true });
   
   // Renderizar la tabla de inmediato
   renderCatalogTable();

@@ -510,6 +510,9 @@ function notifySubscribers() {
       window.dispatchEvent(new CustomEvent('patients-changed', {
         detail: { patients: firestoreState.patients }
       }));
+      window.dispatchEvent(new CustomEvent('medications-changed', {
+        detail: { medications: firestoreState.medications }
+      }));
     } catch (e) {}
 
     updateSubscribers.forEach(cb => {
@@ -659,6 +662,12 @@ export function initRealtimeFirestore(onFirstLoad) {
         return aRank - bRank;
       });
 
+      let hasCatalogMedications = false;
+      let hasCatalogMedicationsV2 = false;
+      let hasCatalogConsultationTypes = false;
+      let hasCatalogCompras = false;
+      let hasCatalogContabilidad = false;
+      let hasCatalogCaja = false;
       let hasCatalogEmployees = false;
       let hasCatalogNominas = false;
       let hasCatalogAnticipos = false;
@@ -676,8 +685,18 @@ export function initRealtimeFirestore(onFirstLoad) {
 
         const type = dData._collectionType;
 
-        if (dId === 'catalog_medications') {
+        if (dId === 'catalog_medications_v2') {
+          hasCatalogMedicationsV2 = true;
+          hasCatalogMedications = true;
+          meds.length = 0;
           meds.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_medications') {
+          hasCatalogMedications = true;
+          if (!hasCatalogMedicationsV2) {
+            meds.push(...(dData.items || []));
+          }
           return;
         }
         if (dId === 'catalog_laboratoryTests') {
@@ -689,6 +708,7 @@ export function initRealtimeFirestore(onFirstLoad) {
           return;
         }
         if (dId === 'catalog_consultationTypes') {
+          hasCatalogConsultationTypes = true;
           types.push(...(dData.items || []));
           return;
         }
@@ -761,14 +781,17 @@ export function initRealtimeFirestore(onFirstLoad) {
           return;
         }
         if (dId === 'catalog_administracion_compras') {
+          hasCatalogCompras = true;
           compras.push(...(dData.items || []));
           return;
         }
         if (dId === 'catalog_administracion_contabilidad') {
+          hasCatalogContabilidad = true;
           contabilidad.push(...(dData.items || []));
           return;
         }
         if (dId === 'catalog_administracion_caja') {
+          hasCatalogCaja = true;
           caja.push(...(dData.items || []));
           return;
         }
@@ -855,11 +878,23 @@ export function initRealtimeFirestore(onFirstLoad) {
         const cleanDoc = { id: dId, ...dData };
         delete cleanDoc._collectionType;
 
-        if (type === 'medications') meds.push(cleanDoc);
+        if (type === 'medications') {
+          if (hasCatalogMedications) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            meds.push(cleanDoc);
+          }
+        }
         else if (type === 'pharmacySales') sales.push(cleanDoc);
         else if (type === 'laboratoryTests') labs.push(cleanDoc);
         else if (type === 'imagingStudies') imgs.push(cleanDoc);
-        else if (type === 'consultationTypes') types.push(cleanDoc);
+        else if (type === 'consultationTypes') {
+          if (hasCatalogConsultationTypes) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            types.push(cleanDoc);
+          }
+        }
         else if (type === 'roomRates') roomRatesList.push(cleanDoc);
         else if (type === 'encamamiento') encamamientosList.push(cleanDoc);
         else if (type === 'emergencias') emergenciasList.push(cleanDoc);
@@ -873,9 +908,27 @@ export function initRealtimeFirestore(onFirstLoad) {
         else if (type === 'liquidacionesUnidosis') liquidacionesList.push(cleanDoc);
         else if (type === 'auditoriasInventario') auditoriasList.push(cleanDoc);
         else if (type === 'autorizacionesEspeciales') autorizacionesList.push(cleanDoc);
-        else if (type === 'administracion_compras') compras.push(cleanDoc);
-        else if (type === 'administracion_contabilidad') contabilidad.push(cleanDoc);
-        else if (type === 'administracion_caja') caja.push(cleanDoc);
+        else if (type === 'administracion_compras') {
+          if (hasCatalogCompras) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            compras.push(cleanDoc);
+          }
+        }
+        else if (type === 'administracion_contabilidad') {
+          if (hasCatalogContabilidad) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            contabilidad.push(cleanDoc);
+          }
+        }
+        else if (type === 'administracion_caja') {
+          if (hasCatalogCaja) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            caja.push(cleanDoc);
+          }
+        }
         else if (type === 'administracion_employees') {
           if (hasCatalogEmployees) {
             deleteDoc(docSnap.ref).catch(() => {});
@@ -937,7 +990,8 @@ export function initRealtimeFirestore(onFirstLoad) {
       const dedupeList = (arr) => {
         const seen = new Set();
         return (arr || []).filter(item => {
-          if (!item || !item.id) return false;
+          if (!item) return false;
+          if (!item.id) return true;
           if (seen.has(item.id)) return false;
           seen.add(item.id);
           return true;
@@ -952,19 +1006,19 @@ export function initRealtimeFirestore(onFirstLoad) {
       firestoreState.roomRates = dedupeList(roomRatesList);
       firestoreState.encamamiento = dedupeList(encamamientosList);
       firestoreState.emergencias = dedupeList(emergenciasList);
-      firestoreState.bajasInventario = bajasList;
-      firestoreState.almacenKardexPEPS = kardexList;
-      firestoreState.recepcionesTecnicas = recepcionesList;
-      firestoreState.requisicionesHospitalarias = requisicionesList;
-      firestoreState.bajasDisposicion = bajasDispList;
-      firestoreState.bitacoraTemperatura = bitacoraList;
-      firestoreState.unidosis24h = unidosisList;
-      firestoreState.liquidacionesUnidosis = liquidacionesList;
-      firestoreState.auditoriasInventario = auditoriasList;
-      firestoreState.autorizacionesEspeciales = autorizacionesList;
-      firestoreState.administracion_compras = compras;
-      firestoreState.administracion_contabilidad = contabilidad;
-      firestoreState.administracion_caja = caja;
+      firestoreState.bajasInventario = dedupeList(bajasList);
+      firestoreState.almacenKardexPEPS = dedupeList(kardexList);
+      firestoreState.recepcionesTecnicas = dedupeList(recepcionesList);
+      firestoreState.requisicionesHospitalarias = dedupeList(requisicionesList);
+      firestoreState.bajasDisposicion = dedupeList(bajasDispList);
+      firestoreState.bitacoraTemperatura = dedupeList(bitacoraList);
+      firestoreState.unidosis24h = dedupeList(unidosisList);
+      firestoreState.liquidacionesUnidosis = dedupeList(liquidacionesList);
+      firestoreState.auditoriasInventario = dedupeList(auditoriasList);
+      firestoreState.autorizacionesEspeciales = dedupeList(autorizacionesList);
+      firestoreState.administracion_compras = dedupeList(compras);
+      firestoreState.administracion_contabilidad = dedupeList(contabilidad);
+      firestoreState.administracion_caja = dedupeList(caja);
 
       // Deduplicar empleados por id (combinando catálogo empaquetado y documentos individuales)
       const uniqueEmployees = [];
@@ -1264,6 +1318,8 @@ export function initRealtimeFirestore(onFirstLoad) {
             return aRank - bRank;
           });
 
+          let hasCatalogMedicationsFb = false;
+          let hasCatalogMedicationsV2Fb = false;
           let hasCatalogEmployeesFb = false;
           let hasCatalogNominasFb = false;
           let hasCatalogAnticiposFb = false;
@@ -1281,8 +1337,18 @@ export function initRealtimeFirestore(onFirstLoad) {
 
             const type = dData._collectionType;
 
-            if (dId === 'catalog_medications') {
+            if (dId === 'catalog_medications_v2') {
+              hasCatalogMedicationsV2Fb = true;
+              hasCatalogMedicationsFb = true;
+              meds.length = 0;
               meds.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_medications') {
+              hasCatalogMedicationsFb = true;
+              if (!hasCatalogMedicationsV2Fb) {
+                meds.push(...(dData.items || []));
+              }
               return;
             }
             if (dId === 'catalog_laboratoryTests') {
@@ -1514,7 +1580,8 @@ export function initRealtimeFirestore(onFirstLoad) {
           const dedupeList = (arr) => {
             const seen = new Set();
             return (arr || []).filter(item => {
-              if (!item || !item.id) return false;
+              if (!item) return false;
+              if (!item.id) return true;
               if (seen.has(item.id)) return false;
               seen.add(item.id);
               return true;
@@ -1529,19 +1596,19 @@ export function initRealtimeFirestore(onFirstLoad) {
           firestoreState.roomRates = dedupeList(roomRatesList);
           firestoreState.encamamiento = dedupeList(encamamientosList);
           firestoreState.emergencias = dedupeList(emergenciasList);
-          firestoreState.bajasInventario = bajasList;
-          firestoreState.almacenKardexPEPS = kardexList;
-          firestoreState.recepcionesTecnicas = recepcionesList;
-          firestoreState.requisicionesHospitalarias = requisicionesList;
-          firestoreState.bajasDisposicion = bajasDispList;
-          firestoreState.bitacoraTemperatura = bitacoraList;
-          firestoreState.unidosis24h = unidosisList;
-          firestoreState.liquidacionesUnidosis = liquidacionesList;
-          firestoreState.auditoriasInventario = auditoriasList;
-          firestoreState.autorizacionesEspeciales = autorizacionesList;
-          firestoreState.administracion_compras = compras;
-          firestoreState.administracion_contabilidad = contabilidad;
-          firestoreState.administracion_caja = caja;
+          firestoreState.bajasInventario = dedupeList(bajasList);
+          firestoreState.almacenKardexPEPS = dedupeList(kardexList);
+          firestoreState.recepcionesTecnicas = dedupeList(recepcionesList);
+          firestoreState.requisicionesHospitalarias = dedupeList(requisicionesList);
+          firestoreState.bajasDisposicion = dedupeList(bajasDispList);
+          firestoreState.bitacoraTemperatura = dedupeList(bitacoraList);
+          firestoreState.unidosis24h = dedupeList(unidosisList);
+          firestoreState.liquidacionesUnidosis = dedupeList(liquidacionesList);
+          firestoreState.auditoriasInventario = dedupeList(auditoriasList);
+          firestoreState.autorizacionesEspeciales = dedupeList(autorizacionesList);
+          firestoreState.administracion_compras = dedupeList(compras);
+          firestoreState.administracion_contabilidad = dedupeList(contabilidad);
+          firestoreState.administracion_caja = dedupeList(caja);
 
           // Deduplicar empleados en fallback
           const uniqueEmployeesFallback = [];

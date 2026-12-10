@@ -408,8 +408,30 @@ export async function saveAppState(state, options = {}) {
   });
 }
 
+function dedupeCatalogArray(items) {
+  if (!Array.isArray(items)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of items) {
+    if (!item) continue;
+    if (item.id) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+    }
+    result.push(item);
+  }
+  return result;
+}
+
+const V2_AUTHORITATIVE_CATALOGS = new Set([
+  'medications',
+  'administracion_enfermeria_cambios',
+  'administracion_enfermeria_roles'
+]);
+
 // Ejecución atómica, consolidada y ultra-optimizada del lote de guardado (ahorra el 99% de cuota diaria)
 async function executeSaveAppStateBatch(state) {
+  const pendingWrites = [];
   try {
     if (!lastSyncedState) {
       lastSyncedState = {};
@@ -421,16 +443,21 @@ async function executeSaveAppStateBatch(state) {
     // Sincronizar catálogo consolidado en 1 solo documento (exactamente 1 escritura por colección modificada)
     function syncCatalog(catalogName, currentList) {
       if (!currentList || !Array.isArray(currentList)) return;
+      const dedupedList = dedupeCatalogArray(currentList);
       const prevList = lastSyncedState && lastSyncedState[catalogName];
-      const hasChanged = !prevList || prevList.length !== currentList.length || JSON.stringify(prevList) !== JSON.stringify(currentList);
+      const hasChanged = !prevList || prevList.length !== dedupedList.length || JSON.stringify(prevList) !== JSON.stringify(dedupedList);
       if (hasChanged) {
-        const cleanItems = JSON.parse(JSON.stringify(currentList));
-        if (catalogName === 'administracion_enfermeria_cambios' || catalogName === 'administracion_enfermeria_roles') {
+        const cleanItems = JSON.parse(JSON.stringify(dedupedList));
+        if (V2_AUTHORITATIVE_CATALOGS.has(catalogName)) {
           const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
-          batch.set(v2Ref, { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() });
+          const v2Data = { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() };
+          batch.set(v2Ref, v2Data);
+          pendingWrites.push({ ref: v2Ref, data: v2Data, label: `catalog_${catalogName}_v2` });
         }
         const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
-        batch.set(docRef, { _collectionType: `catalog_${catalogName}`, items: cleanItems });
+        const docData = { _collectionType: `catalog_${catalogName}`, items: cleanItems };
+        batch.set(docRef, docData);
+        pendingWrites.push({ ref: docRef, data: docData, label: `catalog_${catalogName}` });
         hasWrites = true;
       }
     }
@@ -522,8 +549,17 @@ async function executeSaveAppStateBatch(state) {
       const commitTimeout = new Promise((_, reject) => 
         setTimeout(() => reject(new Error("Firestore batch.commit timeout")), 15000)
       );
-      await Promise.race([batch.commit(), commitTimeout]);
-      console.log("[Firestore] Lote consolidado guardado en la nube con éxito.");
+      try {
+        await Promise.race([batch.commit(), commitTimeout]);
+        console.log("[Firestore] Lote consolidado guardado en la nube con éxito.");
+      } catch (batchErr) {
+        console.warn("[Firestore] Falló batch consolidado, ejecutando guardado individual de respaldo:", batchErr);
+        if (pendingWrites.length > 0) {
+          await Promise.allSettled(
+            pendingWrites.map(w => setDoc(w.ref, w.data).catch(e => console.error(`[Firestore] Error individual en ${w.label}:`, e)))
+          );
+        }
+      }
     }
 
     lastSyncedState = JSON.parse(JSON.stringify(state));
@@ -536,7 +572,7 @@ async function executeSaveAppStateBatch(state) {
 export async function saveCatalogDirectly(catalogName, items) {
   try {
     if (!catalogName || !items || !Array.isArray(items)) return false;
-    const cleanItems = JSON.parse(JSON.stringify(items));
+    const cleanItems = JSON.parse(JSON.stringify(dedupeCatalogArray(items)));
 
     // Sincronizar memoria local, caché local y línea base antes del envío para evitar sobrescrituras por snapshots
     firestoreState[catalogName] = cleanItems;
@@ -544,13 +580,20 @@ export async function saveCatalogDirectly(catalogName, items) {
     lastSyncedState[catalogName] = JSON.parse(JSON.stringify(cleanItems));
     saveStateToLocalCache(true);
 
-    if (catalogName === 'administracion_enfermeria_cambios' || catalogName === 'administracion_enfermeria_roles') {
+    if (V2_AUTHORITATIVE_CATALOGS.has(catalogName)) {
       const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
       await setDoc(v2Ref, { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() });
     }
     const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
     await setDoc(docRef, { _collectionType: `catalog_${catalogName}`, items: cleanItems });
-    console.log(`[Firestore] Catálogo catalog_${catalogName} guardado directamente con éxito.`);
+
+    if (catalogName === 'medications' && typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('medications-changed', { detail: { medications: cleanItems } }));
+      } catch (e) {}
+    }
+
+    console.log(`[Firestore] Catálogo catalog_${catalogName} guardado directamente con éxito (${cleanItems.length} items).`);
     return true;
   } catch (err) {
     console.error(`Error guardando directamente catálogo catalog_${catalogName}:`, err);
