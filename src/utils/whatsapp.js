@@ -1,6 +1,7 @@
 import QRCode from 'qrcode';
 import { getAppState, saveAppState } from '../main.js';
 import { savePatientToFirestore } from '../firebase.js';
+import { syncLocalWhatsAppBridgePresence } from './nursingWhatsAppService.js';
 
 let bridgeStatusCache = {
   online: false,
@@ -56,6 +57,8 @@ export async function checkWhatsAppBridgeStatus() {
           status: data.status || (data.isReady ? 'ready' : (data.qr ? 'qr_ready' : 'starting')),
           error: data.error || null,
           browser: data.browser || null,
+          connectedNumber: data.connectedNumber || null,
+          supportsInbound: !!data.supportsInbound,
           url: url,
           lastCheck: Date.now()
         };
@@ -902,6 +905,7 @@ export function initWhatsAppReceptionistBridge(currentUser) {
   // 5. Iniciar comprobación y auto-arranque silencioso si está offline
   ensureWhatsAppBridgeRunning().then(status => {
     updateWhatsAppPillUI(status);
+    syncLocalWhatsAppBridgePresence(status).catch(() => {});
     if (status.qr && !status.isReady) {
       showWhatsAppQrModal(status.qr);
     }
@@ -912,6 +916,7 @@ export function initWhatsAppReceptionistBridge(currentUser) {
   statusPollingInterval = setInterval(async () => {
     const status = await checkWhatsAppBridgeStatus();
     updateWhatsAppPillUI(status);
+    syncLocalWhatsAppBridgePresence(status).catch(() => {});
   }, 15000);
 
   // 7. Sincronizar citas previamente notificadas para evitar cualquier envío duplicado

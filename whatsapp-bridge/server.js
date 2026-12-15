@@ -35,6 +35,22 @@ let clientStatus = 'starting'; // 'starting', 'qr_ready', 'ready', 'error'
 let clientError = null;
 let detectedBrowser = null;
 let client = null;
+let connectedPhoneNumber = null;
+
+// Cola en memoria de mensajes entrantes para el flujo bidireccional de confirmaciones (máx. 500 mensajes)
+const incomingMessages = [];
+const processedIncomingIds = new Set();
+const MAX_INCOMING_BUFFER = 500;
+
+function recordIncomingMessage(entry) {
+  if (!entry || !entry.id) return null;
+  if (incomingMessages.some(m => m.id === entry.id)) return null;
+  incomingMessages.push(entry);
+  if (incomingMessages.length > MAX_INCOMING_BUFFER) {
+    incomingMessages.splice(0, incomingMessages.length - MAX_INCOMING_BUFFER);
+  }
+  return entry;
+}
 
 // Endpoint GET /api/ping (Verificación rápida de conectividad)
 app.get('/api/ping', (req, res) => {
@@ -50,8 +66,63 @@ app.get('/api/status', (req, res) => {
     qr: isReady ? null : latestQr,
     status: isReady ? 'ready' : (latestQr ? 'qr_ready' : (clientError ? 'error' : 'starting')),
     error: clientError,
-    browser: detectedBrowser
+    browser: detectedBrowser,
+    connectedNumber: isReady ? connectedPhoneNumber : null,
+    supportsInbound: true,
+    unprocessedIncomingCount: incomingMessages.filter(m => !m.processed && !processedIncomingIds.has(m.id)).length
   });
+});
+
+// Endpoint GET /api/incoming-messages (Consulta de respuestas entrantes para confirmación automática de turnos)
+app.get('/api/incoming-messages', (req, res) => {
+  const since = parseInt(req.query.since, 10) || 0;
+  const unprocessedOnly = String(req.query.unprocessedOnly || 'true').toLowerCase() !== 'false';
+  const filtered = incomingMessages.filter(m => {
+    if (since && m.timestamp <= since) return false;
+    if (unprocessedOnly && (m.processed || processedIncomingIds.has(m.id))) return false;
+    return true;
+  });
+  return res.status(200).json({
+    success: true,
+    count: filtered.length,
+    messages: filtered
+  });
+});
+
+// Endpoint POST /api/incoming-messages/ack (Marcar mensajes entrantes como procesados)
+app.post('/api/incoming-messages/ack', (req, res) => {
+  const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids : [];
+  let ackCount = 0;
+  ids.forEach(id => {
+    if (!id) return;
+    processedIncomingIds.add(String(id));
+    const found = incomingMessages.find(m => m.id === String(id));
+    if (found && !found.processed) {
+      found.processed = true;
+      ackCount++;
+    }
+  });
+  return res.status(200).json({ success: true, acknowledged: ackCount });
+});
+
+// Endpoint POST /api/webhook/incoming (Webhook externo o simulador de mensajes entrantes)
+app.post('/api/webhook/incoming', (req, res) => {
+  const { phoneNumber, body, messageId, from } = req.body || {};
+  if (!phoneNumber || !body) {
+    return res.status(400).json({ success: false, error: 'Se requieren phoneNumber y body.' });
+  }
+  const cleanPhone = String(phoneNumber).replace(/[^0-9]/g, '');
+  const entry = recordIncomingMessage({
+    id: messageId ? String(messageId) : `wh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    from: from || `${cleanPhone}@c.us`,
+    phoneNumber: cleanPhone,
+    body: String(body).trim(),
+    timestamp: Date.now(),
+    source: 'webhook',
+    processed: false
+  });
+  console.log(`📩 [Webhook Entrante] De ${cleanPhone}: "${String(body).trim()}"`);
+  return res.status(200).json({ success: true, queued: Boolean(entry), entry });
 });
 
 // Endpoint POST /api/logout (Desvincular WhatsApp para permitir escanear un nuevo QR)
@@ -171,6 +242,50 @@ try {
     latestQr = null;
     clientStatus = 'ready';
     clientError = null;
+    try {
+      connectedPhoneNumber = (client.info && client.info.wid && client.info.wid.user) ? String(client.info.wid.user) : null;
+      if (connectedPhoneNumber) {
+        console.log(`📱 Número vinculado al puente: +${connectedPhoneNumber}`);
+      }
+    } catch (_) {}
+  });
+
+  // Listener bidireccional de mensajes entrantes (para procesar respuestas "OK" / "Confirmado" del personal de enfermería)
+  client.on('message', async (msg) => {
+    try {
+      if (!msg || msg.fromMe) return;
+      const fromRaw = String(msg.from || '');
+      if (!fromRaw || fromRaw.endsWith('@g.us') || fromRaw === 'status@broadcast') return;
+      const bodyText = String(msg.body || '').trim();
+      if (!bodyText) return;
+
+      let resolvedPhone = '';
+      try {
+        const contact = await msg.getContact();
+        if (contact && contact.number) {
+          resolvedPhone = String(contact.number).replace(/[^0-9]/g, '');
+        }
+      } catch (_) {}
+
+      if (!resolvedPhone) {
+        resolvedPhone = fromRaw.replace(/@.*$/, '').replace(/[^0-9]/g, '');
+      }
+      if (!resolvedPhone) return;
+
+      const msgId = (msg.id && msg.id._serialized) ? String(msg.id._serialized) : `in-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      recordIncomingMessage({
+        id: msgId,
+        from: fromRaw,
+        phoneNumber: resolvedPhone,
+        body: bodyText,
+        timestamp: msg.timestamp ? msg.timestamp * 1000 : Date.now(),
+        source: 'whatsapp',
+        processed: false
+      });
+      console.log(`📩 [WhatsApp Entrante] De ${resolvedPhone}: "${bodyText}"`);
+    } catch (inErr) {
+      console.warn('Aviso al capturar mensaje entrante de WhatsApp:', inErr.message);
+    }
   });
 
   client.on('auth_failure', (msg) => {

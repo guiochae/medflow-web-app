@@ -1,8 +1,114 @@
 // src/modules/enfermeriaDepartment.js
-import { saveAppState, saveToFirestore, saveCatalogDirectly, removeFromFirestore } from '../main.js';
+import { getAppState, saveAppState, saveToFirestore, saveCatalogDirectly, removeFromFirestore } from '../main.js';
 import { db, doc, setDoc } from '../firebase.js';
 import logoUrl from '../assets/logo.jpg';
 import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
+import {
+  detectRosterChanges,
+  dispatchNursingRosterNotifications,
+  findActiveWhatsAppBridge,
+  getNursingWhatsAppQueueAndLog,
+  retryPendingNursingNotifications,
+  manualConfirmNurseRoster,
+  processInboundWhatsAppMessage
+} from '../utils/nursingWhatsAppService.js';
+
+// Instantáneas guardadas por mes para detectar exactamente qué enfermeros fueron modificados al pulsar "Guardar Rol"
+const lastSavedRosterSnapshots = {};
+
+function showWhatsAppDispatchFeedback(res, contextLabel = 'Rol de Turnos') {
+  if (!res || res.totalTargets === 0) return;
+  if (res.bridgeMode === 'none' && res.pendingBridgeCount > 0) {
+    showNursingToast(
+      `⚠️ ${contextLabel} guardado. ${res.pendingBridgeCount} notificación(es) quedaron pendientes por falta de puente WhatsApp conectado.`,
+      'info',
+      6000
+    );
+  } else if (res.bridgeMode === 'remote' && res.queuedRemoteCount > 0) {
+    showNursingToast(
+      `📲 ${res.queuedRemoteCount} notificación(es) encolada(s) vía puente WhatsApp de ${res.bridgeOwner || 'estación conectada'}.`,
+      'success',
+      4500
+    );
+  } else if (res.sentCount > 0) {
+    const missingNote = res.missingPhoneCount > 0 ? ` (${res.missingPhoneCount} sin teléfono válido)` : '';
+    showNursingToast(
+      `📲 Enviando ${res.sentCount} resumen(es) personalizado(s) por WhatsApp (cola anti-bloqueo 2–5s)${missingNote}.`,
+      'success',
+      4500
+    );
+  } else if (res.missingPhoneCount > 0) {
+    showNursingToast(
+      `⚠️ ${contextLabel} guardado, pero ${res.missingPhoneCount} colaborador(es) no tienen número de WhatsApp válido registrado.`,
+      'info',
+      5000
+    );
+  }
+}
+
+async function notifyShiftChangeParticipants(changesList, state, eventType = 'CAMBIO_TURNO') {
+  if (!Array.isArray(changesList) || changesList.length === 0) return;
+  const byMonth = new Map();
+  const allEmployees = state.administracion_employees || [];
+
+  changesList.forEach(ch => {
+    if (!ch) return;
+    const mKey = ch.month || (ch.date ? String(ch.date).substring(0, 7) : '');
+    if (!mKey) return;
+    if (!byMonth.has(mKey)) byMonth.set(mKey, new Map());
+    const monthMap = byMonth.get(mKey);
+    const dayNum = ch.date ? parseInt(String(ch.date).split('-')[2], 10) : null;
+
+    const addParty = (empName, roleInSwap, otherPartyName) => {
+      if (!empName) return;
+      const matchedEmp = allEmployees.find(e => e && isSameNursingPerson(e.name, empName)) || {
+        id: null,
+        name: empName,
+        department: 'Enfermería'
+      };
+      const canonicalName = matchedEmp.name || empName;
+      monthMap.set(canonicalName, {
+        employee: matchedEmp,
+        eventType,
+        changedDays: dayNum ? [{
+          day: dayNum,
+          oldShift: roleInSwap === 'cedente' ? (ch.shift || 'M') : 'L',
+          newShift: eventType === 'PERMUTA_ANULADA'
+            ? (roleInSwap === 'cedente' ? (ch.shift || 'M') : 'L')
+            : (roleInSwap === 'cedente' ? 'L' : (ch.shift || 'M')),
+          kind: eventType === 'PERMUTA_ANULADA' ? 'modificado' : (roleInSwap === 'cedente' ? 'anulado' : 'agregado')
+        }] : [],
+        swapDetails: {
+          voucherNumber: ch.voucherNumber,
+          date: ch.date,
+          shift: ch.shift,
+          roleInSwap: eventType === 'PERMUTA_ANULADA' ? 'reversion' : roleInSwap,
+          otherPartyName,
+          summaryText: eventType === 'PERMUTA_ANULADA'
+            ? `Se revirtió la boleta #${ch.voucherNumber} con ${otherPartyName}; tu programación original fue restaurada.`
+            : null
+        }
+      });
+    };
+
+    addParty(ch.originalEmpName, 'cedente', ch.replacementEmpName);
+    addParty(ch.replacementEmpName, 'reemplazante', ch.originalEmpName);
+  });
+
+  for (const [mKey, entriesMap] of byMonth.entries()) {
+    const rosterObj = (state.administracion_enfermeria_roles || []).find(r => r && r.month === mKey);
+    if (!rosterObj) continue;
+    const affectedEntries = Array.from(entriesMap.values());
+    if (affectedEntries.length === 0) continue;
+    const res = await dispatchNursingRosterNotifications({
+      state,
+      rosterObj,
+      monthKey: mKey,
+      affectedEntries
+    });
+    showWhatsAppDispatchFeedback(res, 'Cambio de Turno');
+  }
+}
 
 // ==============================================================================
 // 👩‍⚕️ SUBMÓDULO: GESTIÓN INTEGRAL DEL DEPARTAMENTO DE ENFERMERÍA (RRHH)
@@ -343,13 +449,13 @@ export function deduplicateAndSanitizeNursingStaff(state) {
   return { changed, removedIds };
 }
 
-function showNursingToast(message, type = 'success') {
+function showNursingToast(message, type = 'success', durationMs = 3000) {
   if (typeof document === 'undefined') return;
   let toast = document.getElementById('nursing-floating-toast');
   if (!toast) {
     toast = document.createElement('div');
     toast.id = 'nursing-floating-toast';
-    toast.style.cssText = 'position: fixed; bottom: 24px; right: 24px; z-index: 999999; padding: 12px 18px; border-radius: 10px; font-size: 0.88rem; font-weight: 700; color: #ffffff; box-shadow: 0 12px 30px rgba(0,0,0,0.35); transition: opacity 0.25s ease, transform 0.25s ease; pointer-events: none; max-width: 420px;';
+    toast.style.cssText = 'position: fixed; bottom: 24px; right: 24px; z-index: 999999; padding: 12px 18px; border-radius: 10px; font-size: 0.88rem; font-weight: 700; color: #ffffff; box-shadow: 0 12px 30px rgba(0,0,0,0.35); transition: opacity 0.25s ease, transform 0.25s ease; pointer-events: none; max-width: 440px; line-height: 1.4;';
     document.body.appendChild(toast);
   }
   const bg = type === 'error' ? '#dc2626' : type === 'info' ? '#0284c7' : '#16a34a';
@@ -361,7 +467,7 @@ function showNursingToast(message, type = 'success') {
   toast._hideTimer = setTimeout(() => {
     toast.style.opacity = '0';
     toast.style.transform = 'translateY(10px)';
-  }, 2600);
+  }, durationMs);
 }
 
 function updateNursingPendingBadges(state) {
@@ -703,6 +809,25 @@ function renderEnfermeriaRosterView(container, state) {
     applyPermitToRoster(permit, state, rosterObj);
   });
 
+  // Inicializar instantánea base de este mes si no existe aún (para detectar ediciones exactas antes de "Guardar Rol")
+  if (!lastSavedRosterSnapshots[currentRosterMonth] && rosterObj && rosterObj.schedule) {
+    lastSavedRosterSnapshots[currentRosterMonth] = JSON.parse(JSON.stringify(rosterObj.schedule));
+  }
+
+  // Contadores de confirmación de WhatsApp para el periodo visible
+  const confirmationsMap = rosterObj.confirmations || {};
+  let confirmedStaffCount = 0;
+  let pendingStaffCount = 0;
+  let unnotifiedStaffCount = 0;
+  rosterStaff.forEach(emp => {
+    if (!emp || emp.status === 'Inactivo' || emp.isArchivedHistorical) return;
+    const cKey = Object.keys(confirmationsMap).find(k => isSameNursingPerson(k, emp.name));
+    const cObj = cKey ? confirmationsMap[cKey] : null;
+    if (cObj && cObj.status === 'confirmado') confirmedStaffCount++;
+    else if (cObj && cObj.status === 'pendiente') pendingStaffCount++;
+    else unnotifiedStaffCount++;
+  });
+
   const fitnessIssues = evaluateRosterFitness(rosterObj.schedule, totalDays, rosterStaff);
 
   const dailyCoverage = { M: {}, T: {}, N: {}, MX: {}, '8H': {}, '18H': {}, '24H': {}, 'M/T': {} };
@@ -764,15 +889,46 @@ function renderEnfermeriaRosterView(container, state) {
         <span style="background: #db2777; color: #fff; padding: 2px 6px; border-radius: 4px; font-weight: bold;">P: Permiso</span>
       </div>
 
-      <div style="display: flex; gap: 8px;">
+      <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         <button class="btn btn-secondary btn-small" id="btn-roster-autofill" style="font-size: 0.78rem; padding: 6px 12px; border-color: rgba(0,242,254,0.3); color: var(--accent-primary);" title="Cargar sugerencia de distribución equitativa">
           ✨ Sugerir Rol Equitativo
         </button>
         <button class="btn btn-primary btn-small" id="btn-roster-save" style="font-size: 0.78rem; padding: 6px 12px;">
           💾 Guardar Rol
         </button>
+        <button class="btn btn-secondary btn-small" id="btn-roster-notify-wa" style="font-size: 0.78rem; padding: 6px 12px; border-color: rgba(34,197,94,0.45); color: #4ade80;" title="Enviar resumen personalizado de turnos por WhatsApp a los enfermeros del periodo">
+          📲 Notificar WhatsApp
+        </button>
+        <button class="btn btn-secondary btn-small" id="btn-roster-wa-log" style="font-size: 0.78rem; padding: 6px 12px; border-color: rgba(56,189,248,0.4); color: #38bdf8;" title="Ver historial de envíos, reintentos y confirmaciones recibidas por WhatsApp">
+          📜 Bitácora WhatsApp
+        </button>
         <button class="btn btn-secondary btn-small" id="btn-roster-print" style="font-size: 0.78rem; padding: 6px 12px; border-color: rgba(255,255,255,0.2);">
           🖨️ Imprimir Rol Oficial
+        </button>
+      </div>
+    </div>
+
+    <!-- Barra de Estado de Confirmaciones y Puente de WhatsApp -->
+    <div id="roster-whatsapp-status-bar" style="background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 8px; padding: 9px 14px; margin-bottom: 1rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; font-size: 0.78rem;">
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+        <span id="roster-wa-bridge-indicator" style="display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; background: rgba(148, 163, 184, 0.15); color: #cbd5e1; font-weight: 700; font-size: 0.73rem;">
+          🔄 Verificando puente WhatsApp...
+        </span>
+        <span style="display: inline-flex; align-items: center; gap: 5px; background: rgba(34, 197, 94, 0.15); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.35); padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 0.73rem;">
+          ✅ ${confirmedStaffCount} Confirmado${confirmedStaffCount === 1 ? '' : 's'}
+        </span>
+        <span style="display: inline-flex; align-items: center; gap: 5px; background: rgba(245, 158, 11, 0.16); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.38); padding: 2px 9px; border-radius: 999px; font-weight: 700; font-size: 0.73rem;">
+          ⏳ ${pendingStaffCount} Pendiente${pendingStaffCount === 1 ? '' : 's'}
+        </span>
+        ${unnotifiedStaffCount > 0 ? `
+          <span style="color: var(--text-muted); font-size: 0.72rem;">
+            (${unnotifiedStaffCount} sin notificar aún)
+          </span>
+        ` : ''}
+      </div>
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <button type="button" class="btn btn-secondary btn-small" id="btn-roster-retry-pending-wa" style="display: none; font-size: 0.72rem; padding: 3px 10px; border-color: rgba(245,158,11,0.5); color: #fbbf24;">
+          🔄 Reintentar Pendientes (<span id="roster-wa-retry-count">0</span>)
         </button>
       </div>
     </div>
@@ -935,17 +1091,48 @@ function renderEnfermeriaRosterView(container, state) {
               else if (shift === 'P') { /* Permiso */ }
             }
 
+            const confKey = Object.keys(confirmationsMap).find(k => isSameNursingPerson(k, emp.name));
+            const confInfo = confKey ? confirmationsMap[confKey] : null;
+            let confBadgeHtml = '';
+            if (confInfo && confInfo.status === 'confirmado') {
+              const confDateStr = confInfo.confirmedAt
+                ? new Date(confInfo.confirmedAt).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' })
+                : '';
+              const replyTooltip = `Confirmado por WhatsApp${confDateStr ? ` el ${confDateStr}` : ''}${confInfo.confirmationText ? ` · Respuesta: "${confInfo.confirmationText}"` : ''}`;
+              confBadgeHtml = `<span style="background: rgba(34, 197, 94, 0.2); color: #4ade80; border: 1px solid rgba(34, 197, 94, 0.45); padding: 1px 5px; border-radius: 4px; font-size: 0.58rem; font-weight: 800; white-space: nowrap;" title="${replyTooltip.replace(/"/g, '&quot;')}">✅ Confirmado</span>`;
+            } else if (confInfo && confInfo.status === 'pendiente') {
+              const deliv = confInfo.deliveryStatus || 'enviado';
+              const delivLabels = {
+                enviado: 'Notificado por WhatsApp · Esperando respuesta OK / Confirmado',
+                en_cola: 'En cola de envío WhatsApp (2–5s)...',
+                puente_inactivo: 'Pendiente de envío: no había puente WhatsApp activo',
+                sin_numero: 'Sin número de WhatsApp válido en Gestión de Empleados',
+                error: 'Error al enviar notificación por WhatsApp'
+              };
+              const isWarn = deliv === 'puente_inactivo' || deliv === 'sin_numero' || deliv === 'error';
+              const badgeColor = isWarn ? '#fca5a5' : '#fbbf24';
+              const badgeBg = isWarn ? 'rgba(239, 68, 68, 0.16)' : 'rgba(245, 158, 11, 0.18)';
+              const badgeBorder = isWarn ? 'rgba(239, 68, 68, 0.4)' : 'rgba(245, 158, 11, 0.45)';
+              const badgeLabel = deliv === 'sin_numero'
+                ? '📵 Sin Tel.'
+                : (deliv === 'puente_inactivo' ? '⚠️ Sin Puente' : (deliv === 'error' ? '❌ Error WA' : (deliv === 'en_cola' ? '📤 Enviando' : '⏳ Pendiente')));
+              confBadgeHtml = `<span style="background: ${badgeBg}; color: ${badgeColor}; border: 1px solid ${badgeBorder}; padding: 1px 5px; border-radius: 4px; font-size: 0.58rem; font-weight: 800; white-space: nowrap;" title="${delivLabels[deliv] || 'Pendiente de confirmación'}">${badgeLabel}</span>`;
+            }
+
             return `
               <tr style="border-bottom: 1px solid rgba(255,255,255,0.06);" data-emp-name="${emp.name}">
                 
                 <td style="padding: 6px 10px; text-align: left; position: sticky; left: 0; background: #0f172a; z-index: 4; border-right: 2px solid #334155; font-weight: bold; color: #f8fafc; overflow: hidden; text-overflow: ellipsis;">
-                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-                    <span>${emp.name}</span>
-                    ${exitDay !== null ? `
-                      <span style="background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); padding: 1px 5px; border-radius: 4px; font-size: 0.6rem; font-weight: bold; white-space: nowrap;" title="Baja Laboral el ${exitInfo.exitDate}">
-                        BAJA ${exitInfo.exitDate.substring(5)}
-                      </span>
-                    ` : ''}
+                  <div style="display: flex; flex-direction: column; gap: 3px;">
+                    <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                      <span>${emp.name}</span>
+                      ${exitDay !== null ? `
+                        <span style="background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); padding: 1px 5px; border-radius: 4px; font-size: 0.6rem; font-weight: bold; white-space: nowrap;" title="Baja Laboral el ${exitInfo.exitDate}">
+                          BAJA ${exitInfo.exitDate.substring(5)}
+                        </span>
+                      ` : ''}
+                    </div>
+                    ${confBadgeHtml ? `<div style="display: flex; align-items: center; gap: 4px;">${confBadgeHtml}</div>` : ''}
                   </div>
                 </td>
 
@@ -1156,10 +1343,25 @@ function renderEnfermeriaRosterView(container, state) {
   if (btnAutofill) {
     btnAutofill.addEventListener('click', async () => {
       if (confirm(`¿Desea autogenerar una distribución equitativa de turnos para ${currentMonthTitle}? Esto respetará los descansos reglamentarios post-guardia nocturna.`)) {
+        const prevSchedSnapshot = JSON.parse(JSON.stringify(rosterObj.schedule || {}));
         autogenerateEquitableRoster(rosterObj, totalDays, rosterStaff, state, currentRosterMonth);
         await saveAppState(state, { immediate: true });
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        lastSavedRosterSnapshots[currentRosterMonth] = JSON.parse(JSON.stringify(rosterObj.schedule || {}));
+
         showNursingToast(`✨ Rol optimizado y distribuido equitativamente para ${currentMonthTitle}.`);
+
+        // Disparar notificaciones personalizadas de WhatsApp tras el guardado exitoso
+        const affected = detectRosterChanges(prevSchedSnapshot, rosterObj.schedule, currentRosterMonth, rosterStaff, { isNewPublication: true });
+        if (affected.length > 0) {
+          const waRes = await dispatchNursingRosterNotifications({
+            state,
+            rosterObj,
+            monthKey: currentRosterMonth,
+            affectedEntries: affected
+          });
+          showWhatsAppDispatchFeedback(waRes, `Rol ${currentMonthTitle}`);
+        }
         renderEnfermeriaRosterView(container, state);
       }
     });
@@ -1168,19 +1370,152 @@ function renderEnfermeriaRosterView(container, state) {
   const btnSave = container.querySelector('#btn-roster-save');
   if (btnSave) {
     btnSave.addEventListener('click', async () => {
+      const prevBtnText = btnSave.textContent;
+      btnSave.disabled = true;
+      btnSave.textContent = '⏳ Guardando...';
+
+      const prevSnap = lastSavedRosterSnapshots[currentRosterMonth] || {};
+      const wasNeverNotified = !rosterObj.confirmations || Object.keys(rosterObj.confirmations).length === 0;
+      const affected = detectRosterChanges(prevSnap, rosterObj.schedule, currentRosterMonth, rosterStaff, {
+        isNewPublication: wasNeverNotified
+      });
+
       rosterObj.updatedAt = new Date().toISOString();
       rosterObj.status = 'Publicado';
+
+      const savedOk = await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles);
       await saveAppState(state, { immediate: true });
-      
-      try {
-        await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles);
-      } catch (e) {
-        console.warn("Aviso Firestore Roster:", e);
+
+      if (!savedOk) {
+        btnSave.disabled = false;
+        btnSave.textContent = prevBtnText;
+        showNursingToast('❌ Error al guardar el Rol de Turnos en la base de datos. Intente nuevamente.', 'error', 5000);
+        return;
       }
 
-      alert(`✅ Rol de Turnos para ${currentMonthTitle} guardado y publicado correctamente.`);
+      lastSavedRosterSnapshots[currentRosterMonth] = JSON.parse(JSON.stringify(rosterObj.schedule || {}));
+
+      // Despachar notificaciones de WhatsApp SOLO después de confirmar guardado en BD y SOLO a enfermeros afectados
+      if (affected.length > 0) {
+        const waRes = await dispatchNursingRosterNotifications({
+          state,
+          rosterObj,
+          monthKey: currentRosterMonth,
+          affectedEntries: affected
+        });
+        showWhatsAppDispatchFeedback(waRes, `Rol ${currentMonthTitle}`);
+      } else {
+        showNursingToast(`✅ Rol de Turnos para ${currentMonthTitle} guardado y publicado correctamente.`);
+      }
+
       renderEnfermeriaRosterView(container, state);
     });
+  }
+
+  // Botón manual para notificar/reenviar resúmenes personalizados por WhatsApp a los enfermeros del periodo
+  const btnNotifyWa = container.querySelector('#btn-roster-notify-wa');
+  if (btnNotifyWa) {
+    btnNotifyWa.addEventListener('click', async () => {
+      const activeRosterNurses = rosterStaff.filter(e => e && e.status !== 'Inactivo' && !e.isArchivedHistorical);
+      const pendingOrUnnotified = activeRosterNurses.filter(emp => {
+        const ck = Object.keys(confirmationsMap).find(k => isSameNursingPerson(k, emp.name));
+        return !ck || confirmationsMap[ck].status !== 'confirmado';
+      });
+      const targetList = pendingOrUnnotified.length > 0 ? pendingOrUnnotified : activeRosterNurses;
+      if (targetList.length === 0) {
+        showNursingToast('ℹ️ No hay enfermeros activos en este periodo para notificar.', 'info');
+        return;
+      }
+      const modeDesc = pendingOrUnnotified.length > 0
+        ? `${targetList.length} enfermero(s) pendiente(s) de confirmar`
+        : `todos los ${targetList.length} enfermeros activos`;
+      if (!confirm(`¿Desea enviar el resumen personalizado de turnos de ${currentMonthTitle} por WhatsApp a ${modeDesc}?\n\nCada colaborador recibirá únicamente sus turnos vigentes/futuros con retardo anti-bloqueo (2–5s).`)) {
+        return;
+      }
+
+      btnNotifyWa.disabled = true;
+      btnNotifyWa.textContent = '⏳ Procesando cola...';
+      const affectedEntries = targetList.map(emp => ({
+        employee: emp,
+        eventType: 'NUEVA_ASIGNACION',
+        changedDays: []
+      }));
+      const waRes = await dispatchNursingRosterNotifications({
+        state,
+        rosterObj,
+        monthKey: currentRosterMonth,
+        affectedEntries
+      });
+      showWhatsAppDispatchFeedback(waRes, `Notificación ${currentMonthTitle}`);
+      renderEnfermeriaRosterView(container, state);
+    });
+  }
+
+  // Botón para abrir la Bitácora de Envíos y Confirmaciones de WhatsApp
+  const btnWaLog = container.querySelector('#btn-roster-wa-log');
+  if (btnWaLog) {
+    btnWaLog.addEventListener('click', () => {
+      openNursingWhatsAppAuditModal(currentRosterMonth, rosterObj, rosterStaff, state, () => {
+        renderEnfermeriaRosterView(container, getAppState() || state);
+      });
+    });
+  }
+
+  // Botón para reintentar envíos pendientes (puente_inactivo / error)
+  const btnRetryWa = container.querySelector('#btn-roster-retry-pending-wa');
+  if (btnRetryWa) {
+    btnRetryWa.addEventListener('click', async () => {
+      btnRetryWa.disabled = true;
+      const res = await retryPendingNursingNotifications();
+      showNursingToast(res.message, res.ok ? 'success' : 'info', 4500);
+      renderEnfermeriaRosterView(container, getAppState() || state);
+    });
+  }
+
+  // Hidratar en vivo el estado del puente activo y conteo de cola pendiente
+  (async () => {
+    try {
+      const [bridgeInfo, queueInfo] = await Promise.all([
+        findActiveWhatsAppBridge(),
+        getNursingWhatsAppQueueAndLog()
+      ]);
+      const indEl = container.querySelector('#roster-wa-bridge-indicator');
+      if (indEl) {
+        if (bridgeInfo.available) {
+          indEl.style.background = 'rgba(34, 197, 94, 0.16)';
+          indEl.style.color = '#4ade80';
+          indEl.style.border = '1px solid rgba(34, 197, 94, 0.4)';
+          const modeLabel = bridgeInfo.mode === 'local' ? 'Esta estación' : bridgeInfo.ownerName;
+          indEl.textContent = `🟢 Puente WhatsApp Activo (${modeLabel})`;
+        } else {
+          indEl.style.background = 'rgba(245, 158, 11, 0.14)';
+          indEl.style.color = '#fbbf24';
+          indEl.style.border = '1px solid rgba(245, 158, 11, 0.4)';
+          indEl.textContent = '🟡 Sin puente WhatsApp conectado (modo cola pendiente)';
+        }
+      }
+      const retryCount = (queueInfo.queue || []).filter(j => j && (j.status === 'puente_inactivo' || j.status === 'error')).length;
+      const retryBtn = container.querySelector('#btn-roster-retry-pending-wa');
+      const retryCountEl = container.querySelector('#roster-wa-retry-count');
+      if (retryBtn && retryCountEl) {
+        retryCountEl.textContent = String(retryCount);
+        retryBtn.style.display = retryCount > 0 ? 'inline-flex' : 'none';
+      }
+    } catch (_) {}
+  })();
+
+  // Refresco en tiempo real cuando llegan confirmaciones ("OK" / "Confirmado") o avanza la cola de envíos
+  if (typeof window !== 'undefined' && !window._nursingWaRealtimeBound) {
+    window._nursingWaRealtimeBound = true;
+    const refreshActiveRoster = () => {
+      const enfArea = document.getElementById('enf-content-area');
+      if (!enfArea || activeEnfSubTab !== 'rol-turnos') return;
+      const focused = document.activeElement;
+      if (focused && focused.classList && focused.classList.contains('roster-cell-select')) return;
+      renderEnfermeriaRosterView(enfArea, getAppState());
+    };
+    window.addEventListener('enfermeria-roles-changed', refreshActiveRoster);
+    window.addEventListener('nursing-wa-queue-changed', refreshActiveRoster);
   }
 
   const btnPrint = container.querySelector('#btn-roster-print');
@@ -1547,6 +1882,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
         await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
         await saveAppState(state, { immediate: true });
+        notifyShiftChangeParticipants(pendingList.filter(c => c && c.status === 'Autorizado'), state, 'CAMBIO_TURNO').catch(() => {});
       } catch (err) {
         console.warn("Direct save error approving all shift changes:", err);
       }
@@ -1601,6 +1937,7 @@ function renderEnfermeriaShiftChangesView(container, state) {
         await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
         await saveAppState(state, { immediate: true });
+        notifyShiftChangeParticipants([change], state, 'CAMBIO_TURNO').catch(() => {});
       } catch (err) {
         console.warn("Direct save error:", err);
       }
@@ -1704,6 +2041,9 @@ function renderEnfermeriaShiftChangesView(container, state) {
           }
         }
         await saveAppState(state, { immediate: true });
+        if (isApproved) {
+          notifyShiftChangeParticipants([change], state, 'PERMUTA_ANULADA').catch(() => {});
+        }
       } catch (err) {
         console.warn("Direct save error on deleting shift change:", err);
       }
@@ -2317,6 +2657,7 @@ function openNewShiftChangeModal(state, onSavedCallback) {
       await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
       if (shouldAutoAuthorize) {
         await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+        notifyShiftChangeParticipants([newChange], state, 'CAMBIO_TURNO').catch(() => {});
       }
     } catch (fsErr) {
       console.warn("Direct Firestore save error for new shift change:", fsErr);
@@ -2521,6 +2862,9 @@ export function openEditShiftChangeModal(change, state, onSavedCallback) {
     try {
       await saveCatalogDirectly('administracion_enfermeria_cambios', state.administracion_enfermeria_cambios);
       await saveCatalogDirectly('administracion_enfermeria_roles', state.administracion_enfermeria_roles || []);
+      if (statusVal === 'Autorizado') {
+        notifyShiftChangeParticipants([change], state, 'CAMBIO_TURNO').catch(() => {});
+      }
     } catch (fsErr) {
       console.warn("Direct Firestore save error for edited shift change:", fsErr);
     }
@@ -3866,4 +4210,200 @@ export function ensureNursingEmployeesSeeded(state) {
       hireDate: '2024-01-15'
     });
   });
+}
+
+async function openNursingWhatsAppAuditModal(monthKey, rosterObj, rosterStaff, state, onUpdated) {
+  const existing = document.getElementById('nursing-wa-audit-modal');
+  if (existing) existing.remove();
+
+  const overlay = document.createElement('div');
+  overlay.id = 'nursing-wa-audit-modal';
+  overlay.style.cssText = 'position: fixed; inset: 0; z-index: 99999; background: rgba(0, 0, 0, 0.78); backdrop-filter: blur(5px); display: flex; align-items: center; justify-content: center; padding: 16px;';
+
+  const renderModal = async () => {
+    const [bridgeInfo, queueData] = await Promise.all([
+      findActiveWhatsAppBridge(),
+      getNursingWhatsAppQueueAndLog()
+    ]);
+
+    const liveState = getAppState() || state;
+    const freshRoster = (liveState.administracion_enfermeria_roles || []).find(r => r && r.month === monthKey) || rosterObj;
+    const confs = (freshRoster && freshRoster.confirmations) || {};
+    const queue = queueData.queue || [];
+    const auditLog = queueData.auditLog || [];
+    const pendingRetryCount = queue.filter(j => j && (j.status === 'puente_inactivo' || j.status === 'error')).length;
+
+    const statusBadge = (st) => {
+      const map = {
+        enviado:         { bg: 'rgba(34,197,94,0.18)',  color: '#4ade80', label: '✅ Enviado' },
+        confirmado:      { bg: 'rgba(16,185,129,0.22)', color: '#34d399', label: '✅ Confirmado' },
+        en_cola:         { bg: 'rgba(56,189,248,0.18)', color: '#38bdf8', label: '📤 En Cola' },
+        puente_inactivo: { bg: 'rgba(245,158,11,0.18)', color: '#fbbf24', label: '⚠️ Puente Inactivo' },
+        sin_numero:      { bg: 'rgba(239,68,68,0.16)',  color: '#fca5a5', label: '📵 Sin Número' },
+        error:           { bg: 'rgba(239,68,68,0.22)',  color: '#f87171', label: '❌ Error' }
+      };
+      const cfg = map[st] || { bg: 'rgba(148,163,184,0.18)', color: '#cbd5e1', label: st || 'N/D' };
+      return `<span style="background: ${cfg.bg}; color: ${cfg.color}; padding: 2px 7px; border-radius: 4px; font-size: 0.7rem; font-weight: 700; white-space: nowrap;">${cfg.label}</span>`;
+    };
+
+    const activeNurses = (rosterStaff || []).filter(e => e && e.status !== 'Inactivo' && !e.isArchivedHistorical);
+
+    overlay.innerHTML = `
+      <div class="glass-card" style="width: 100%; max-width: 920px; max-height: 88vh; overflow-y: auto; padding: 1.5rem; border-top: 3px solid #22c55e;">
+        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--border-color); margin-bottom: 14px;">
+          <div>
+            <h3 style="margin: 0; font-size: 1.12rem; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+              <span>📲</span> Notificaciones y Confirmaciones WhatsApp — ${monthKey}
+            </h3>
+            <p style="margin: 3px 0 0 0; font-size: 0.76rem; color: var(--text-muted);">
+              Estado de recepción por enfermero, cola anti-bloqueo (2–5s) y bitácora de respuestas automáticas ("OK" / "Confirmado").
+            </p>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center;">
+            ${pendingRetryCount > 0 ? `
+              <button type="button" class="btn btn-primary btn-small" id="modal-wa-retry-btn" style="font-size: 0.76rem; padding: 5px 10px;">
+                🔄 Reintentar Pendientes (${pendingRetryCount})
+              </button>
+            ` : ''}
+            <button type="button" class="btn btn-secondary btn-small" id="modal-wa-close-btn" style="font-size: 0.8rem; padding: 5px 12px;">
+              ✖ Cerrar
+            </button>
+          </div>
+        </div>
+
+        <div style="background: rgba(15,23,42,0.45); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 0.8rem;">
+          <div>
+            <strong>Puente Emisor Detectado:</strong>
+            ${bridgeInfo.available
+              ? `<span style="color: #4ade80; font-weight: 700;">🟢 Conectado (${bridgeInfo.mode === 'local' ? 'Esta computadora' : bridgeInfo.ownerName}${bridgeInfo.connectedNumber ? ` · +${bridgeInfo.connectedNumber}` : ''})</span>`
+              : `<span style="color: #fbbf24; font-weight: 700;">🟡 Sin puente conectado (los mensajes permanecen en cola pendiente)</span>`}
+          </div>
+          <span style="font-size: 0.74rem; color: var(--text-muted);">Palabras clave automáticas: <strong>OK, Confirmado, Enterado, Recibido, De acuerdo, 👍</strong></span>
+        </div>
+
+        <!-- Tabla 1: Estado de Confirmación por Enfermero -->
+        <h4 style="margin: 0 0 8px 0; font-size: 0.88rem; color: var(--accent-primary);">👩‍⚕️ Estado de Confirmación del Personal (${activeNurses.length})</h4>
+        <div style="overflow-x: auto; margin-bottom: 18px; border: 1px solid var(--border-color); border-radius: 8px;">
+          <table style="width: 100%; border-collapse: collapse; font-size: 0.78rem;">
+            <thead>
+              <tr style="background: rgba(15,23,42,0.85); color: #cbd5e1; text-align: left;">
+                <th style="padding: 8px 10px;">Enfermero/a</th>
+                <th style="padding: 8px 10px;">WhatsApp</th>
+                <th style="padding: 8px 10px;">Envío</th>
+                <th style="padding: 8px 10px;">Confirmación</th>
+                <th style="padding: 8px 10px;">Respuesta / Fecha</th>
+                <th style="padding: 8px 10px; text-align: right;">Acciones</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${activeNurses.map(emp => {
+                const ck = Object.keys(confs).find(k => isSameNursingPerson(k, emp.name));
+                const c = ck ? confs[ck] : null;
+                const phoneDisplay = (c && c.phone) || emp.whatsapp_number || emp.phone || 'Sin número';
+                const isConfirmed = c && c.status === 'confirmado';
+                const confTime = c && c.confirmedAt ? new Date(c.confirmedAt).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' }) : '';
+                return `
+                  <tr style="border-top: 1px solid var(--border-color);">
+                    <td style="padding: 7px 10px; font-weight: 700; color: var(--text-primary);">${emp.name}</td>
+                    <td style="padding: 7px 10px; font-family: monospace; color: var(--text-muted);">${phoneDisplay}</td>
+                    <td style="padding: 7px 10px;">${c ? statusBadge(c.deliveryStatus || 'enviado') : `<span style="color: var(--text-muted); font-size: 0.72rem;">Sin notificar</span>`}</td>
+                    <td style="padding: 7px 10px;">
+                      ${isConfirmed
+                        ? `<span style="background: rgba(34,197,94,0.2); color: #4ade80; padding: 2px 7px; border-radius: 4px; font-weight: 800; font-size: 0.7rem;">✅ Confirmado</span>`
+                        : (c ? `<span style="background: rgba(245,158,11,0.18); color: #fbbf24; padding: 2px 7px; border-radius: 4px; font-weight: 700; font-size: 0.7rem;">⏳ Pendiente</span>` : `<span style="color: var(--text-muted); font-size: 0.72rem;">—</span>`)}
+                    </td>
+                    <td style="padding: 7px 10px; font-size: 0.72rem; color: var(--text-muted);">
+                      ${isConfirmed ? `"${c.confirmationText || 'OK'}" · ${confTime}` : (c && c.notifiedAt ? `Enviado: ${new Date(c.notifiedAt).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' })}` : '—')}
+                    </td>
+                    <td style="padding: 7px 10px; text-align: right; white-space: nowrap;">
+                      <button type="button" class="btn btn-secondary btn-small btn-wa-resend-one" data-emp-name="${emp.name}" style="font-size: 0.68rem; padding: 2px 7px;">📲 Enviar</button>
+                      ${!isConfirmed ? `<button type="button" class="btn btn-secondary btn-small btn-wa-confirm-one" data-emp-name="${emp.name}" style="font-size: 0.68rem; padding: 2px 7px; color: #4ade80; border-color: rgba(34,197,94,0.4);">✓ Confirmar</button>` : ''}
+                    </td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Tabla 2: Bitácora Histórica de Envíos y Confirmaciones -->
+        <h4 style="margin: 0 0 8px 0; font-size: 0.88rem; color: var(--accent-primary);">📜 Bitácora de Auditoría WhatsApp (Últimos ${Math.min(auditLog.length, 40)} registros)</h4>
+        <div style="max-height: 240px; overflow-y: auto; border: 1px solid var(--border-color); border-radius: 8px;">
+          ${auditLog.length === 0
+            ? `<div style="padding: 18px; text-align: center; color: var(--text-muted); font-size: 0.8rem;">Aún no hay eventos registrados en la bitácora de notificaciones de Enfermería.</div>`
+            : `<table style="width: 100%; border-collapse: collapse; font-size: 0.74rem;">
+                <thead>
+                  <tr style="background: rgba(15,23,42,0.85); color: #cbd5e1; text-align: left; position: sticky; top: 0;">
+                    <th style="padding: 6px 9px;">Fecha / Hora</th>
+                    <th style="padding: 6px 9px;">Colaborador</th>
+                    <th style="padding: 6px 9px;">Estado</th>
+                    <th style="padding: 6px 9px;">Detalle</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${auditLog.slice(0, 40).map(log => `
+                    <tr style="border-top: 1px solid var(--border-color);">
+                      <td style="padding: 6px 9px; white-space: nowrap; color: var(--text-muted);">${log.createdAt ? new Date(log.createdAt).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' }) : '—'}</td>
+                      <td style="padding: 6px 9px; font-weight: 700; color: var(--text-primary);">${log.employeeName || '—'}</td>
+                      <td style="padding: 6px 9px;">${statusBadge(log.status)}</td>
+                      <td style="padding: 6px 9px; color: var(--text-muted);">${log.detail || ''}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>`}
+        </div>
+      </div>
+    `;
+
+    overlay.querySelector('#modal-wa-close-btn')?.addEventListener('click', () => overlay.remove());
+
+    overlay.querySelector('#modal-wa-retry-btn')?.addEventListener('click', async (ev) => {
+      ev.target.disabled = true;
+      const res = await retryPendingNursingNotifications();
+      showNursingToast(res.message, res.ok ? 'success' : 'info', 4500);
+      await renderModal();
+      if (onUpdated) onUpdated();
+    });
+
+    overlay.querySelectorAll('.btn-wa-resend-one').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const empName = btn.getAttribute('data-emp-name');
+        const emp = activeNurses.find(e => e.name === empName);
+        if (!emp) return;
+        btn.disabled = true;
+        const waRes = await dispatchNursingRosterNotifications({
+          state: liveState,
+          rosterObj: freshRoster,
+          monthKey,
+          affectedEntries: [{ employee: emp, eventType: 'MODIFICACION', changedDays: [] }]
+        });
+        showWhatsAppDispatchFeedback(waRes, emp.name);
+        await renderModal();
+        if (onUpdated) onUpdated();
+      });
+    });
+
+    overlay.querySelectorAll('.btn-wa-confirm-one').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const empName = btn.getAttribute('data-emp-name');
+        btn.disabled = true;
+        try {
+          await manualConfirmNurseRoster(monthKey, empName, 'Confirmado en bitácora por Jefatura');
+          showNursingToast(`✅ Confirmación registrada para ${empName}.`);
+          await renderModal();
+          if (onUpdated) onUpdated();
+        } catch (err) {
+          showNursingToast(`❌ Error confirmando: ${err.message || err}`, 'error');
+          btn.disabled = false;
+        }
+      });
+    });
+  };
+
+  overlay.addEventListener('click', (e) => {
+    if (e.target === overlay) overlay.remove();
+  });
+
+  document.body.appendChild(overlay);
+  await renderModal();
 }
