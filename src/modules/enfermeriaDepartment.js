@@ -165,7 +165,11 @@ export function deduplicateAndSanitizeNursingStaff(state) {
 
   let changed = false;
 
-  // 1. Saneamiento de matrices schedule en todos los roles: eliminar claves duplicadas y personal ajeno a Enfermería
+  // 1. Saneamiento de matrices schedule en todos los roles: eliminar claves duplicadas y personal ajeno a Enfermería (preservando historial pasado)
+  const nowDateSan = new Date();
+  const curMonthSan = `${nowDateSan.getFullYear()}-${String(nowDateSan.getMonth() + 1).padStart(2, '0')}`;
+  const curDaySan = nowDateSan.getDate();
+
   state.administracion_enfermeria_roles.forEach(roster => {
     if (!roster || !roster.schedule) return;
     const keys = Object.keys(roster.schedule);
@@ -173,11 +177,34 @@ export function deduplicateAndSanitizeNursingStaff(state) {
 
     keys.forEach(k => {
       // Eliminar del schedule a colaboradores que explícitamente NO pertenecen a Enfermería (Administración, Lavandería, Limpieza, etc.)
+      // Respetando turnos pasados ya cumplidos si existieran (para no alterar reportes históricos tras un cambio de cargo).
       const matchedEmp = state.administracion_employees.find(e => e && isSameNursingPerson(e.name, k));
       if (matchedEmp && !isNursingDepartmentEmployee(matchedEmp)) {
-        delete roster.schedule[k];
-        changed = true;
-        return;
+        const schedObj = roster.schedule[k] || {};
+        const rMonth = String(roster.month || '');
+        const hasPastWorked = Object.keys(schedObj).some(dKey => {
+          const dNum = parseInt(dKey, 10);
+          if (isNaN(dNum)) return false;
+          if (rMonth > curMonthSan) return false;
+          if (rMonth === curMonthSan && dNum > curDaySan) return false;
+          const v = schedObj[dKey];
+          return Boolean(v && v !== 'L' && v !== 'BAJA' && v !== '-');
+        });
+
+        if (!hasPastWorked || rMonth > curMonthSan) {
+          delete roster.schedule[k];
+          changed = true;
+          return;
+        } else if (rMonth === curMonthSan) {
+          // Conservar días pasados (<= curDaySan) y limpiar días futuros (> curDaySan)
+          Object.keys(schedObj).forEach(dKey => {
+            const dNum = parseInt(dKey, 10);
+            if (!isNaN(dNum) && dNum > curDaySan && schedObj[dKey] !== 'BAJA') {
+              schedObj[dKey] = 'BAJA';
+              changed = true;
+            }
+          });
+        }
       }
 
       let activeCount = 0;
@@ -562,14 +589,28 @@ function renderEnfermeriaRosterView(container, state) {
       schedule: {}
     };
 
-    DEFAULT_NURSING_ROSTER_SAMPLE.forEach(sample => {
-      rosterObj.schedule[sample.name] = {};
-      for (let d = 1; d <= totalDays; d++) {
-        rosterObj.schedule[sample.name][d] = (currentRosterMonth === '2026-10' && sample.shifts[d - 1]) 
-          ? sample.shifts[d - 1] 
-          : 'L';
-      }
-    });
+    // Poblar nuevo rol mensual directamente desde el personal activo real de Enfermería (sin re-inyectar personal eliminado)
+    const activeNursingForNewMonth = getNursingRosterStaff(state, currentRosterMonth);
+    if (activeNursingForNewMonth.length > 0) {
+      activeNursingForNewMonth.forEach(emp => {
+        const sampleMatch = currentRosterMonth === '2026-10'
+          ? DEFAULT_NURSING_ROSTER_SAMPLE.find(s => isSameNursingPerson(s.name, emp.name))
+          : null;
+        rosterObj.schedule[emp.name] = {};
+        for (let d = 1; d <= totalDays; d++) {
+          rosterObj.schedule[emp.name][d] = (sampleMatch && sampleMatch.shifts[d - 1])
+            ? sampleMatch.shifts[d - 1]
+            : 'L';
+        }
+      });
+    } else if (currentRosterMonth === '2026-10') {
+      DEFAULT_NURSING_ROSTER_SAMPLE.forEach(sample => {
+        rosterObj.schedule[sample.name] = {};
+        for (let d = 1; d <= totalDays; d++) {
+          rosterObj.schedule[sample.name][d] = sample.shifts[d - 1] || 'L';
+        }
+      });
+    }
 
     state.administracion_enfermeria_roles.push(rosterObj);
   }
@@ -3455,6 +3496,266 @@ export function applyPermitToRoster(permit, state, targetRoster = null) {
 }
 
 
+function getDaysInMonthStr(monthStr) {
+  if (!monthStr || !/^\d{4}-\d{2}$/.test(monthStr)) return 31;
+  const [y, m] = monthStr.split('-').map(n => parseInt(n, 10));
+  return new Date(y, m, 0).getDate();
+}
+
+function hasWorkedShiftsInRange(empSchedule, startDay, endDay) {
+  if (!empSchedule || typeof empSchedule !== 'object') return false;
+  for (let d = startDay; d <= endDay; d++) {
+    const val = empSchedule[d] || empSchedule[String(d)];
+    if (val && val !== 'L' && val !== 'BAJA' && val !== '-') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findScheduleKeyForEmployee(schedule, empName) {
+  if (!schedule || !empName) return null;
+  if (Object.prototype.hasOwnProperty.call(schedule, empName)) return empName;
+  return Object.keys(schedule).find(k => isSameNursingPerson(k, empName)) || null;
+}
+
+export function isActiveRosterNurse(emp) {
+  if (!emp) return false;
+  if (emp.status === 'Inactivo') return false;
+  return isNursingDepartmentEmployee(emp) && !isEmployeeJefa(emp);
+}
+
+/**
+ * Sincroniza automáticamente los roles de turnos (administracion_enfermeria_roles)
+ * cuando se crea, edita, cambia de cargo/área, inactiva o elimina un empleado.
+ *
+ * Reglas de negocio:
+ * - CREATE o UPDATE hacia Enfermería activa: agrega automáticamente al empleado en el rol
+ *   del periodo vigente y todos los periodos futuros registrados.
+ * - UPDATE de nombre dentro de Enfermería: renombra su clave preservando todos sus turnos.
+ * - DELETE / baja o cambio de cargo fuera de Enfermería: remueve al colaborador de todos los
+ *   meses futuros y de los días futuros del mes vigente, preservando intactos todos los turnos
+ *   pasados ya cumplidos (guardando metadatos históricos en archivedStaffMeta para reportes).
+ */
+export function syncEmployeeWithNursingRosters(employeesList, rolesList, changeEvent = {}) {
+  const safeEmployees = Array.isArray(employeesList) ? employeesList : [];
+  const safeRoles = Array.isArray(rolesList) ? rolesList : [];
+
+  const action = String(changeEvent.action || 'UPDATE').toUpperCase();
+  const prevEmp = changeEvent.prevEmployee || null;
+  const nextEmp = changeEvent.nextEmployee || null;
+
+  const now = new Date();
+  const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const todayDay = now.getDate();
+  const todayYMD = `${currentMonth}-${String(todayDay).padStart(2, '0')}`;
+
+  const effectiveYMD = (changeEvent.effectiveDate && /^\d{4}-\d{2}-\d{2}$/.test(changeEvent.effectiveDate))
+    ? changeEvent.effectiveDate
+    : ((nextEmp && nextEmp.exitDate && /^\d{4}-\d{2}-\d{2}$/.test(nextEmp.exitDate)) ? nextEmp.exitDate : todayYMD);
+  const cutoffMonth = effectiveYMD.substring(0, 7);
+  const cutoffDay = parseInt(effectiveYMD.substring(8, 10), 10) || todayDay;
+
+  const wasNurse = isActiveRosterNurse(prevEmp);
+  const isNowNurse = action === 'DELETE' ? false : isActiveRosterNurse(nextEmp);
+
+  let changed = false;
+  let rolesTouched = 0;
+  let summary = '';
+
+  const ensureCurrentMonthRoster = () => {
+    let curRoster = safeRoles.find(r => r && r.month === currentMonth);
+    if (!curRoster) {
+      const totalDays = getDaysInMonthStr(currentMonth);
+      curRoster = {
+        id: `ROSTER-${currentMonth}`,
+        month: currentMonth,
+        status: 'Publicado',
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        createdBy: 'Sincronización Automática RRHH',
+        schedule: {}
+      };
+      safeEmployees.filter(isActiveRosterNurse).forEach(emp => {
+        curRoster.schedule[emp.name] = {};
+        for (let d = 1; d <= totalDays; d++) {
+          curRoster.schedule[emp.name][d] = 'L';
+        }
+      });
+      safeRoles.push(curRoster);
+      changed = true;
+    }
+    return curRoster;
+  };
+
+  // CASO 1: Alta en Enfermería (nuevo empleado de enfermería o cambio de cargo/reactivación hacia Enfermería)
+  if ((action === 'CREATE' && isNowNurse) || (action === 'UPDATE' && !wasNurse && isNowNurse)) {
+    ensureCurrentMonthRoster();
+    const targetName = nextEmp.name;
+
+    safeRoles.forEach(roster => {
+      if (!roster || !roster.month || roster.month < currentMonth) return;
+      roster.schedule = roster.schedule || {};
+      const totalDays = getDaysInMonthStr(roster.month);
+      const existingKey = findScheduleKeyForEmployee(roster.schedule, targetName) ||
+        (prevEmp ? findScheduleKeyForEmployee(roster.schedule, prevEmp.name) : null);
+
+      if (existingKey) {
+        const existingSched = roster.schedule[existingKey] || {};
+        if (existingKey !== targetName) {
+          roster.schedule[targetName] = existingSched;
+          delete roster.schedule[existingKey];
+        }
+        // Si fue reactivado/reincorporado en el mes vigente o futuro, restaurar días futuros marcados como BAJA a 'L'
+        const startDay = roster.month === currentMonth ? todayDay : 1;
+        for (let d = startDay; d <= totalDays; d++) {
+          if (!roster.schedule[targetName][d] || roster.schedule[targetName][d] === 'BAJA') {
+            roster.schedule[targetName][d] = 'L';
+          }
+        }
+      } else {
+        roster.schedule[targetName] = {};
+        for (let d = 1; d <= totalDays; d++) {
+          roster.schedule[targetName][d] = 'L';
+        }
+      }
+
+      // Retirar marca de archivo histórico en periodos vigentes/futuros
+      if (roster.archivedStaffMeta) {
+        Object.keys(roster.archivedStaffMeta).forEach(archKey => {
+          if (isSameNursingPerson(archKey, targetName) || (prevEmp && isSameNursingPerson(archKey, prevEmp.name))) {
+            delete roster.archivedStaffMeta[archKey];
+          }
+        });
+      }
+
+      roster.updatedAt = now.toISOString();
+      changed = true;
+      rolesTouched++;
+    });
+
+    summary = `Agregado automáticamente al Rol de Turnos de Enfermería (${rolesTouched} periodo(s) vigente/futuro(s)).`;
+  }
+  // CASO 2: Sigue siendo personal activo de Enfermería (sincronizar cambio de nombre y garantizar presencia en roles vigentes/futuros)
+  else if (action === 'UPDATE' && wasNurse && isNowNurse) {
+    ensureCurrentMonthRoster();
+    const oldName = prevEmp.name;
+    const newName = nextEmp.name;
+
+    safeRoles.forEach(roster => {
+      if (!roster || !roster.month || roster.month < currentMonth) return;
+      roster.schedule = roster.schedule || {};
+      const totalDays = getDaysInMonthStr(roster.month);
+      const existingKey = findScheduleKeyForEmployee(roster.schedule, oldName) ||
+        findScheduleKeyForEmployee(roster.schedule, newName);
+
+      if (existingKey && existingKey !== newName) {
+        roster.schedule[newName] = roster.schedule[existingKey];
+        delete roster.schedule[existingKey];
+        roster.updatedAt = now.toISOString();
+        changed = true;
+        rolesTouched++;
+      } else if (!existingKey) {
+        roster.schedule[newName] = {};
+        for (let d = 1; d <= totalDays; d++) {
+          roster.schedule[newName][d] = 'L';
+        }
+        roster.updatedAt = now.toISOString();
+        changed = true;
+        rolesTouched++;
+      }
+    });
+
+    if (changed) {
+      summary = `Datos actualizados en el Rol de Turnos de Enfermería (${rolesTouched} periodo(s)).`;
+    }
+  }
+  // CASO 3: Baja / Eliminación o Cambio de cargo fuera de Enfermería (limpiar asignaciones futuras preservando historial pasado)
+  else if ((action === 'DELETE' && wasNurse) || (action === 'UPDATE' && wasNurse && !isNowNurse)) {
+    const targetName = (prevEmp && prevEmp.name) || (nextEmp && nextEmp.name);
+    const prevPosition = (prevEmp && (prevEmp.position || prevEmp.role)) || 'Enfermería';
+    const archiveReason = action === 'DELETE'
+      ? 'Baja de personal'
+      : (nextEmp && nextEmp.status === 'Inactivo' ? (nextEmp.exitReason || 'Inactivado') : `Traslado a ${(nextEmp && nextEmp.department) || 'otra área'}`);
+
+    let futureRemoved = 0;
+    let historicalPreserved = 0;
+
+    safeRoles.forEach(roster => {
+      if (!roster || !roster.month || !roster.schedule) return;
+      const key = findScheduleKeyForEmployee(roster.schedule, targetName);
+      if (!key) return;
+
+      const totalDays = getDaysInMonthStr(roster.month);
+
+      if (roster.month < cutoffMonth) {
+        // Mes pasado: preservar 100% intacto y registrar metadatos históricos para reportes
+        if (hasWorkedShiftsInRange(roster.schedule[key], 1, totalDays)) {
+          roster.archivedStaffMeta = roster.archivedStaffMeta || {};
+          roster.archivedStaffMeta[key] = {
+            name: key,
+            position: prevPosition,
+            exitDate: effectiveYMD,
+            reason: archiveReason,
+            archivedAt: now.toISOString()
+          };
+          roster.updatedAt = now.toISOString();
+          changed = true;
+          historicalPreserved++;
+        }
+      } else if (roster.month === cutoffMonth) {
+        // Mes vigente: conservar intactos días 1..cutoffDay y remover asignaciones futuras (cutoffDay+1..totalDays)
+        const hadPastShifts = hasWorkedShiftsInRange(roster.schedule[key], 1, cutoffDay);
+        if (hadPastShifts) {
+          for (let d = cutoffDay + 1; d <= totalDays; d++) {
+            roster.schedule[key][d] = 'BAJA';
+          }
+          roster.archivedStaffMeta = roster.archivedStaffMeta || {};
+          roster.archivedStaffMeta[key] = {
+            name: key,
+            position: prevPosition,
+            exitDate: effectiveYMD,
+            reason: archiveReason,
+            archivedAt: now.toISOString()
+          };
+          roster.updatedAt = now.toISOString();
+          changed = true;
+          rolesTouched++;
+          futureRemoved++;
+          historicalPreserved++;
+        } else {
+          delete roster.schedule[key];
+          if (roster.archivedStaffMeta && roster.archivedStaffMeta[key]) {
+            delete roster.archivedStaffMeta[key];
+          }
+          roster.updatedAt = now.toISOString();
+          changed = true;
+          rolesTouched++;
+          futureRemoved++;
+        }
+      } else {
+        // Meses futuros (> cutoffMonth): remover completamente del rol de turnos
+        delete roster.schedule[key];
+        if (roster.archivedStaffMeta && roster.archivedStaffMeta[key]) {
+          delete roster.archivedStaffMeta[key];
+        }
+        roster.updatedAt = now.toISOString();
+        changed = true;
+        rolesTouched++;
+        futureRemoved++;
+      }
+    });
+
+    if (changed) {
+      summary = historicalPreserved > 0
+        ? `Removido de asignaciones futuras en el Rol de Turnos (historial de ${historicalPreserved} periodo(s) pasado(s) preservado intacto).`
+        : `Removido automáticamente del Rol de Turnos de Enfermería (${futureRemoved} periodo(s) actualizado(s)).`;
+    }
+  }
+
+  return { changed, rolesTouched, summary, roles: safeRoles };
+}
+
 export function getNursingEmployeesList(state) {
   const emps = state.administracion_employees || [];
   const nursing = emps.filter(e => isNursingDepartmentEmployee(e));
@@ -3485,7 +3786,7 @@ export function getNursingRosterStaff(state, targetMonth) {
 
   // Ocultar a partir del mes siguiente de su salida a colaboradores dados de baja o que hayan renunciado
   const monthStart = `${targetMonth}-01`;
-  return staff.filter(emp => {
+  const activeForMonth = staff.filter(emp => {
     const exitInfo = getEmployeeExitInfo(emp, targetMonth, state);
     if (exitInfo.exitDate && exitInfo.exitDate < monthStart) {
       return false; // La persona ya causó baja antes de este mes, no debe aparecer en el rol
@@ -3495,63 +3796,74 @@ export function getNursingRosterStaff(state, targetMonth) {
     }
     return true;
   });
+
+  // Preservar en reportes históricos a personal que ya cumplió turnos en este mes (aunque haya sido dado de baja o cambiado de área)
+  const rosterObj = (state.administracion_enfermeria_roles || []).find(r => r && r.month === targetMonth);
+  if (rosterObj && rosterObj.archivedStaffMeta && rosterObj.schedule) {
+    const totalDays = getDaysInMonthStr(targetMonth);
+    Object.entries(rosterObj.archivedStaffMeta).forEach(([archName, meta]) => {
+      if (!archName || !rosterObj.schedule[archName]) return;
+      if (meta && meta.exitDate && meta.exitDate < monthStart) return;
+      if (!hasWorkedShiftsInRange(rosterObj.schedule[archName], 1, totalDays)) return;
+      const alreadyInList = activeForMonth.some(e => isSameNursingPerson(e.name, archName));
+      if (!alreadyInList) {
+        activeForMonth.push({
+          id: `archived-${normalizeNursingPersonName(archName).replace(/\s+/g, '-')}`,
+          name: archName,
+          position: (meta && meta.position) || 'Enfermería (Histórico)',
+          department: 'Enfermería',
+          status: 'Inactivo',
+          exitDate: (meta && meta.exitDate) || null,
+          exitReason: (meta && meta.reason) || 'Baja / Cambio de área',
+          isArchivedHistorical: true
+        });
+      }
+    });
+  }
+
+  return activeForMonth;
 }
 
 export function ensureNursingEmployeesSeeded(state) {
-  state.administracion_employees = state.administracion_employees || [];
-  
-  // 1. Asegurar a Vanessa Morales como Jefa del Departamento de Enfermería
-  const jefaExists = state.administracion_employees.some(e => e.name && e.name.trim().toLowerCase().includes('vanessa morales'));
-  if (!jefaExists) {
-    state.administracion_employees.unshift({
-      id: 'emp-enf-jefa-1',
-      employee_code: 'EMP-010',
-      name: 'VANESSA MORALES',
-      position: 'JEFA DE DEPARTAMENTO DE ENFERMERIA',
-      department: 'Enfermería',
-      shift: 'Administrativo / Diurno (8 Horas)',
-      salary: 6500.00,
-      phone: '+502 5555-0100',
-      whatsapp_number: '+502 5555-0100',
-      status: 'Activo',
-      isJefa: true,
-      isFixed8h: true,
-      hireDate: '2023-01-15'
-    });
-  } else {
-    const jefaEmp = state.administracion_employees.find(e => e.name && e.name.trim().toLowerCase().includes('vanessa morales'));
-    if (jefaEmp) {
-      jefaEmp.isJefa = true;
-      jefaEmp.isFixed8h = true;
-      jefaEmp.position = 'JEFA DE DEPARTAMENTO DE ENFERMERIA';
-    }
+  state.administracion_employees = Array.isArray(state.administracion_employees) ? state.administracion_employees : [];
+
+  // Solo inicializar la plantilla base si la tabla de empleados está completamente vacía (arranque inicial).
+  // NUNCA re-insertar colaboradores que el administrador eliminó o dio de baja, ni sobrescribir nombres editados.
+  if (state.administracion_employees.length > 0) {
+    return;
   }
 
-  // 2. Asegurar al personal de turno rotativo (sin duplicar bajo ninguna variante de nombre)
+  state.administracion_employees.unshift({
+    id: 'emp-enf-jefa-1',
+    employee_code: 'EMP-010',
+    name: 'VANESSA MORALES',
+    position: 'JEFA DE DEPARTAMENTO DE ENFERMERIA',
+    department: 'Enfermería',
+    shift: 'Administrativo / Diurno (8 Horas)',
+    salary: 6500.00,
+    phone: '+502 5555-0100',
+    whatsapp_number: '+502 5555-0100',
+    status: 'Activo',
+    isJefa: true,
+    isFixed8h: true,
+    hireDate: '2023-01-15'
+  });
+
   DEFAULT_NURSING_ROSTER_SAMPLE.forEach((sample, idx) => {
-    const existingEmp = state.administracion_employees.find(e => isSameNursingPerson(e.name, sample.name));
-    if (!existingEmp) {
-      state.administracion_employees.push({
-        id: `emp-enf-${idx + 1}`,
-        employee_code: `EMP-0${String(11 + idx)}`,
-        name: sample.name,
-        position: sample.role,
-        department: 'Enfermería',
-        shift: 'Rotativo Asistencial',
-        salary: 4200.00,
-        phone: '+502 5555-010' + (idx + 1),
-        whatsapp_number: '+502 5555-010' + (idx + 1),
-        status: 'Activo',
-        isJefa: false,
-        isFixed8h: false,
-        hireDate: '2024-01-15'
-      });
-    } else {
-      // Si ya existe pero no tenía título clínico en el nombre, actualizar al nombre oficial para el rol
-      const hasPrefix = /^(a\.e\.|e\.|lic\.)/i.test(existingEmp.name);
-      if (!hasPrefix) {
-        existingEmp.name = sample.name;
-      }
-    }
+    state.administracion_employees.push({
+      id: `emp-enf-${idx + 1}`,
+      employee_code: `EMP-0${String(11 + idx)}`,
+      name: sample.name,
+      position: sample.role,
+      department: 'Enfermería',
+      shift: 'Rotativo Asistencial',
+      salary: 4200.00,
+      phone: '+502 5555-010' + (idx + 1),
+      whatsapp_number: '+502 5555-010' + (idx + 1),
+      status: 'Activo',
+      isJefa: false,
+      isFixed8h: false,
+      hireDate: '2024-01-15'
+    });
   });
 }

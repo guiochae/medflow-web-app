@@ -295,10 +295,13 @@ export async function recordAttendance({ employeeCode, type, method = 'QR', ipAd
     }
   }
 
-  // Fallback 3: Consulta directa de respaldo a Firestore si aún no se encuentra
+  // Fallback 3: Consulta directa de respaldo a Firestore si aún no se encuentra (priorizando catálogo autoritativo v2)
   if (!employee) {
     try {
-      const docSnap = await getDoc(doc(db, 'multimedica', 'catalog_administracion_employees'));
+      let docSnap = await getDoc(doc(db, 'multimedica', 'catalog_administracion_employees_v2'));
+      if (!docSnap.exists()) {
+        docSnap = await getDoc(doc(db, 'multimedica', 'catalog_administracion_employees'));
+      }
       if (docSnap.exists()) {
         const dData = docSnap.data();
         const emps = dData.items || [];
@@ -340,10 +343,11 @@ export async function recordAttendance({ employeeCode, type, method = 'QR', ipAd
     delete employee.exitReason;
     delete employee.liquidatedAt;
 
-    // Persistir la reactivación en Firestore en segundo plano para limpiar cualquier residuo
+    // Persistir la reactivación en Firestore en segundo plano para limpiar cualquier residuo (respetando v2)
     try {
+      const empV2Ref = doc(db, 'multimedica', 'catalog_administracion_employees_v2');
       const empDocRef = doc(db, 'multimedica', 'catalog_administracion_employees');
-      getDoc(empDocRef).then(snap => {
+      getDoc(empV2Ref).then(v2Snap => v2Snap.exists() ? v2Snap : getDoc(empDocRef)).then(snap => {
         if (snap.exists()) {
           const emps = snap.data().items || [];
           const target = emps.find(e => e && (e.id === employee.id || e.employee_code === employee.employee_code));
@@ -352,7 +356,9 @@ export async function recordAttendance({ employeeCode, type, method = 'QR', ipAd
             delete target.exitDate;
             delete target.exitReason;
             delete target.liquidatedAt;
-            setDoc(empDocRef, { items: emps }, { merge: true }).catch(() => {});
+            const nowTs = Date.now();
+            setDoc(empV2Ref, { _collectionType: 'catalog_administracion_employees_v2', items: emps, updatedAt: nowTs }, { merge: true }).catch(() => {});
+            setDoc(empDocRef, { _collectionType: 'catalog_administracion_employees', items: emps, updatedAt: nowTs }, { merge: true }).catch(() => {});
           }
         }
       }).catch(() => {});

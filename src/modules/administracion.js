@@ -1,10 +1,10 @@
-import { getAppState, saveAppState, saveToFirestore, saveCatalogDirectly, backfillEmployeeCodes, removeFromFirestore, purgeAndSanitizePayrolls, reconcileAndRecoverLiquidaciones, isEmployeeResignedOrLiquidated, parsePayrollMonth, isPermanentlyExcludedEmployeeCode } from '../main.js';
+import { getAppState, saveAppState, saveToFirestore, saveCatalogDirectly, saveCatalogsAtomic, backfillEmployeeCodes, removeFromFirestore, purgeAndSanitizePayrolls, reconcileAndRecoverLiquidaciones, isEmployeeResignedOrLiquidated, parsePayrollMonth, isPermanentlyExcludedEmployeeCode } from '../main.js';
 import { simulateOnPurchaseCreated, simulateOnPayrollGenerated } from '../utils/cloud_functions.js';
 import { notifyEmployeeWelcome } from '../utils/whatsapp.js';
 import { renderRrhhAsistencia } from './attendanceManager.js';
 import { renderRrhhReportes } from './attendanceReports.js';
 import { renderReportesTab } from './reportesAdmin.js';
-import { renderRrhhEnfermeria } from './enfermeriaDepartment.js';
+import { renderRrhhEnfermeria, syncEmployeeWithNursingRosters, isActiveRosterNurse } from './enfermeriaDepartment.js';
 import { detectSingleFaceAndDescriptor, captureCompressedFaceThumbnail, loadFaceModels } from '../utils/faceAttendance.js';
 import { db, saveStateToLocalCache } from '../firebase.js';
 import { doc, setDoc, deleteDoc } from 'firebase/firestore';
@@ -1566,6 +1566,7 @@ function renderComprasTab(container, state) {
 // 👥 SUBMÓDULO: RECURSOS HUMANOS (RRHH)
 // ==========================================
 function renderRrhhTab(container, state) {
+  state = getAppState() || state;
   state.administracion_employees = state.administracion_employees || [];
   state.administracion_asistencias = state.administracion_asistencias || [];
   state.administracion_asistencias_audit = state.administracion_asistencias_audit || [];
@@ -1659,8 +1660,64 @@ function renderRrhhTab(container, state) {
   }
 }
 
+// Notificación flotante (Toast) visible para confirmaciones y errores de base de datos en Administración / RRHH
+function showAdminToast(message, type = 'success', durationMs = 4200) {
+  if (typeof document === 'undefined') return;
+  let toast = document.getElementById('admin-floating-toast');
+  if (!toast) {
+    toast = document.createElement('div');
+    toast.id = 'admin-floating-toast';
+    toast.style.cssText = 'position: fixed; bottom: 24px; right: 24px; z-index: 999999; padding: 12px 18px; border-radius: 10px; font-size: 0.86rem; font-weight: 700; color: #ffffff; box-shadow: 0 12px 30px rgba(0,0,0,0.38); transition: opacity 0.25s ease, transform 0.25s ease; pointer-events: none; max-width: 460px; line-height: 1.4; white-space: pre-line;';
+    document.body.appendChild(toast);
+  }
+  const bg = type === 'error' ? '#dc2626' : type === 'warning' ? '#d97706' : type === 'info' ? '#0284c7' : '#16a34a';
+  toast.style.background = bg;
+  toast.textContent = message;
+  toast.style.opacity = '1';
+  toast.style.transform = 'translateY(0)';
+  if (toast._hideTimer) clearTimeout(toast._hideTimer);
+  toast._hideTimer = setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(10px)';
+  }, durationMs);
+}
+
+/**
+ * Ejecuta de forma ATÓMICA el guardado de empleados y la sincronización automática
+ * con el Rol de Turnos de Enfermería dentro de un único WriteBatch de Firestore.
+ * Espera confirmación real de la base de datos ANTES de actualizar el estado en memoria.
+ */
+async function persistEmployeesWithRosterSync(liveState, nextEmployees, changeEvent) {
+  const workingEmployees = JSON.parse(JSON.stringify(nextEmployees || []));
+  const workingRoles = JSON.parse(JSON.stringify(liveState.administracion_enfermeria_roles || []));
+
+  const rosterSync = syncEmployeeWithNursingRosters(workingEmployees, workingRoles, changeEvent);
+
+  const catalogsToCommit = {
+    administracion_employees: workingEmployees
+  };
+  if (rosterSync.changed) {
+    catalogsToCommit.administracion_enfermeria_roles = rosterSync.roles;
+  }
+
+  // Escritura atómica confirmada en Firestore (si falla, lanza error y NO altera liveState)
+  await saveCatalogsAtomic(catalogsToCommit);
+
+  // Confirmado por Firestore: actualizar estado en memoria
+  liveState.administracion_employees = workingEmployees;
+  if (rosterSync.changed) {
+    liveState.administracion_enfermeria_roles = rosterSync.roles;
+  }
+
+  return { ok: true, rosterSync };
+}
+
 // Empleados y Recomendador de Contrataciones
 function renderRrhhEmpleados(container, state) {
+  // Usar siempre el estado más reciente en memoria
+  const freshState = getAppState();
+  if (freshState) state = freshState;
+
   // Asegurar que todos los colaboradores tengan su código correlativo asignado
   backfillEmployeeCodes(state);
 
@@ -1735,7 +1792,7 @@ function renderRrhhEmpleados(container, state) {
             </div>
           </div>
 
-          <div class="form-row" style="display: grid; grid-template-columns: 1.2fr 0.8fr; gap: 10px;">
+          <div class="form-row" style="display: grid; grid-template-columns: ${isEditing ? '1fr 1fr 0.8fr' : '1.2fr 0.8fr'}; gap: 10px;">
             <div class="form-group">
               <label>Salario Propuesto Mensual (Q) *</label>
               <input type="number" id="e-salary" required min="0.01" step="any" value="${editingEmp ? editingEmp.salary : '4500.00'}">
@@ -1744,6 +1801,15 @@ function renderRrhhEmpleados(container, state) {
               <label>Fecha de Contratación *</label>
               <input type="date" id="e-date" required value="${editingEmp && editingEmp.hireDate ? editingEmp.hireDate.substring(0, 10) : new Date().toISOString().substring(0, 10)}">
             </div>
+            ${isEditing ? `
+              <div class="form-group">
+                <label>Estado Laboral *</label>
+                <select id="e-status" required style="width: 100%; padding: 8px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border-color); border-radius: 4px;">
+                  <option value="Activo" ${!editingEmp || editingEmp.status !== 'Inactivo' ? 'selected' : ''}>Activo</option>
+                  <option value="Inactivo" ${editingEmp && editingEmp.status === 'Inactivo' ? 'selected' : ''}>Inactivo (Baja)</option>
+                </select>
+              </div>
+            ` : ''}
           </div>
 
           <!-- Widget Algoritmo Recomendador -->
@@ -1803,6 +1869,12 @@ function renderRrhhEmpleados(container, state) {
                           ${e.employee_code || 'EMP-S/C'}
                         </span>
                         <strong style="font-size: 0.88rem; color: var(--text-primary);">${e.name}</strong>
+                        ${e.status === 'Inactivo'
+                          ? `<span style="background: rgba(239,68,68,0.18); color: #f87171; padding: 1px 6px; border-radius: 4px; font-size: 0.68rem; font-weight: 700;">🔴 Inactivo</span>`
+                          : `<span style="background: rgba(34,197,94,0.14); color: #4ade80; padding: 1px 6px; border-radius: 4px; font-size: 0.68rem; font-weight: 700;">🟢 Activo</span>`}
+                        ${isActiveRosterNurse(e)
+                          ? `<span style="background: rgba(14,165,233,0.16); color: #38bdf8; padding: 1px 6px; border-radius: 4px; font-size: 0.68rem; font-weight: 700;" title="Sincronizado automáticamente con el Rol de Turnos de Enfermería">📅 En Rol de Turnos</span>`
+                          : ''}
                         ${e.face_descriptor ? `<span style="background: rgba(34,197,94,0.15); color: #22c55e; padding: 1px 6px; border-radius: 4px; font-size: 0.7rem; font-weight: 600;">👤 Rostro Enrolado</span>` : `<span style="background: rgba(239,68,68,0.1); color: #f87171; padding: 1px 6px; border-radius: 4px; font-size: 0.7rem;">⚠️ Sin Rostro</span>`}
                       </div>
                       <span style="font-size: 0.75rem; color: var(--text-muted); display: block; margin-top: 3px;">
@@ -1914,104 +1986,164 @@ function renderRrhhEmpleados(container, state) {
   salaryInput.addEventListener('input', executeRecommendationAlgorithm);
   executeRecommendationAlgorithm();
 
-  // Submit Empleado Form
-  document.getElementById('admin-employee-form').addEventListener('submit', async (e) => {
+  // Submit Empleado Form (CREATE / UPDATE con persistencia atómica confirmada y sincronización automática con Rol de Turnos)
+  const empForm = document.getElementById('admin-employee-form');
+  empForm.addEventListener('submit', async (e) => {
     e.preventDefault();
 
-    const name = document.getElementById('e-name').value.trim();
-    const pos = document.getElementById('e-position').value.trim();
-    const dept = document.getElementById('e-department').value;
-    const shift = document.getElementById('e-shift').value;
-    let whatsapp = document.getElementById('e-whatsapp').value.trim();
-    const salary = parseFloat(salaryInput.value) || 0;
-    const hireDate = document.getElementById('e-date').value;
-
-    // Formatear WhatsApp a formato limpio E.164
-    let cleanPhone = whatsapp.replace(/[^0-9+]/g, '');
-    if (!cleanPhone.startsWith('+')) {
-      if (cleanPhone.length === 8) {
-        cleanPhone = '+502' + cleanPhone;
-      } else if (!cleanPhone.startsWith('502')) {
-        cleanPhone = '+502' + cleanPhone;
-      } else {
-        cleanPhone = '+' + cleanPhone;
-      }
+    const submitBtn = empForm.querySelector('button[type="submit"]');
+    const originalBtnText = submitBtn ? submitBtn.textContent : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '⏳ Guardando en base de datos...';
     }
 
-    if (isEditing) {
-      const emp = state.administracion_employees.find(x => x.id === editingEmployeeId);
-      if (emp) {
-        emp.name = name;
-        emp.position = pos;
-        emp.department = dept;
-        emp.specialty = dept;
-        emp.shift = shift;
-        emp.whatsapp_number = cleanPhone;
-        emp.phone = cleanPhone;
-        emp.salary = salary;
-        emp.hireDate = hireDate;
-        emp.updatedAt = new Date().toISOString();
+    try {
+      const liveState = getAppState();
+      const currentList = Array.isArray(liveState.administracion_employees) ? liveState.administracion_employees : [];
 
-        // Eliminar posibles documentos independientes legados en Firestore
+      const name = document.getElementById('e-name').value.trim();
+      const pos = document.getElementById('e-position').value.trim();
+      const dept = document.getElementById('e-department').value;
+      const shift = document.getElementById('e-shift').value;
+      const whatsapp = document.getElementById('e-whatsapp').value.trim();
+      const salary = parseFloat(salaryInput.value) || 0;
+      const hireDate = document.getElementById('e-date').value;
+      const statusEl = document.getElementById('e-status');
+      const statusVal = statusEl ? statusEl.value : 'Activo';
+
+      if (!name || !pos || !dept) {
+        throw new Error('Complete los campos obligatorios: Nombre, Puesto y Departamento.');
+      }
+
+      // Formatear WhatsApp a formato limpio E.164
+      let cleanPhone = whatsapp.replace(/[^0-9+]/g, '');
+      if (!cleanPhone.startsWith('+')) {
+        if (cleanPhone.length === 8) {
+          cleanPhone = '+502' + cleanPhone;
+        } else if (!cleanPhone.startsWith('502')) {
+          cleanPhone = '+502' + cleanPhone;
+        } else {
+          cleanPhone = '+' + cleanPhone;
+        }
+      }
+
+      const nextEmployees = JSON.parse(JSON.stringify(currentList));
+
+      if (isEditing) {
+        const targetIdx = nextEmployees.findIndex(x => x && x.id === editingEmployeeId);
+        if (targetIdx === -1) {
+          throw new Error('No se encontró el colaborador seleccionado para actualizar.');
+        }
+
+        const prevEmpSnapshot = JSON.parse(JSON.stringify(nextEmployees[targetIdx]));
+        const updatedEmp = {
+          ...nextEmployees[targetIdx],
+          name,
+          position: pos,
+          department: dept,
+          specialty: dept,
+          shift,
+          whatsapp_number: cleanPhone,
+          phone: cleanPhone,
+          salary,
+          hireDate,
+          status: statusVal,
+          updatedAt: new Date().toISOString()
+        };
+
+        if (statusVal === 'Inactivo' && !updatedEmp.exitDate) {
+          updatedEmp.exitDate = new Date().toISOString().substring(0, 10);
+        } else if (statusVal === 'Activo') {
+          delete updatedEmp.exitDate;
+          delete updatedEmp.exitReason;
+        }
+
+        nextEmployees[targetIdx] = updatedEmp;
+
+        // Guardado ATÓMICO (Empleados + Rol de Turnos) esperando confirmación real de Firestore
+        const { rosterSync } = await persistEmployeesWithRosterSync(liveState, nextEmployees, {
+          action: 'UPDATE',
+          prevEmployee: prevEmpSnapshot,
+          nextEmployee: updatedEmp
+        });
+
+        // Limpiar posibles documentos individuales legados DESPUÉS de confirmar el catálogo autoritativo
         try {
           if (editingEmployeeId) deleteDoc(doc(db, 'multimedica', editingEmployeeId)).catch(() => {});
-          if (emp.employee_code) deleteDoc(doc(db, 'multimedica', emp.employee_code)).catch(() => {});
+          if (updatedEmp.employee_code) deleteDoc(doc(db, 'multimedica', updatedEmp.employee_code)).catch(() => {});
         } catch (_) {}
 
-        await saveCatalogDirectly('administracion_employees', state.administracion_employees);
-        await saveAppState(state, { immediate: true });
-        renderRrhhEmpleados(container, state);
-        alert(`✅ Colaborador ${name} actualizado exitosamente.`);
+        editingEmployeeId = null;
+        renderRrhhEmpleados(container, liveState);
+
+        const syncLine = rosterSync && rosterSync.summary ? `\n📅 ${rosterSync.summary}` : '';
+        showAdminToast(`✅ Colaborador ${name} actualizado permanentemente.${syncLine}`, 'success', 4800);
+      } else {
+        // Calcular siguiente código correlativo EMP-001, EMP-002, ...
+        let maxSeq = 0;
+        nextEmployees.forEach(emp => {
+          if (emp && emp.employee_code && /^EMP-\d+$/i.test(emp.employee_code)) {
+            const num = parseInt(emp.employee_code.replace(/^EMP-/i, ''), 10);
+            if (!isNaN(num) && num > maxSeq) maxSeq = num;
+          }
+        });
+        maxSeq++;
+        const employeeCode = `EMP-${String(maxSeq).padStart(3, '0')}`;
+
+        const newEmp = {
+          id: 'emp-' + Date.now(),
+          employee_code: employeeCode,
+          name,
+          position: pos,
+          department: dept,
+          specialty: dept,
+          shift,
+          whatsapp_number: cleanPhone,
+          phone: cleanPhone,
+          salary,
+          hireDate,
+          absences: 0,
+          warnings: 0,
+          status: 'Activo',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+
+        nextEmployees.push(newEmp);
+
+        // Guardado ATÓMICO (Empleados + Rol de Turnos) esperando confirmación real de Firestore
+        const { rosterSync } = await persistEmployeesWithRosterSync(liveState, nextEmployees, {
+          action: 'CREATE',
+          prevEmployee: null,
+          nextEmployee: newEmp
+        });
+
+        // Disparar notificación vía WhatsApp Bridge de forma asíncrona tras confirmar guardado
+        notifyEmployeeWelcome(newEmp);
+
+        renderRrhhEmpleados(container, liveState);
+
+        const syncLine = rosterSync && rosterSync.summary ? `\n📅 ${rosterSync.summary}` : '';
+        showAdminToast(`✅ Colaborador ${name} guardado (${employeeCode}).${syncLine}`, 'success', 5200);
       }
-      editingEmployeeId = null;
-    } else {
-      // Calcular siguiente código correlativo EMP-001, EMP-002, ...
-      let maxSeq = 0;
-      (state.administracion_employees || []).forEach(emp => {
-        if (emp.employee_code && /^EMP-\d+$/i.test(emp.employee_code)) {
-          const num = parseInt(emp.employee_code.replace(/^EMP-/i, ''), 10);
-          if (!isNaN(num) && num > maxSeq) maxSeq = num;
-        }
-      });
-      maxSeq++;
-      const employeeCode = `EMP-${String(maxSeq).padStart(3, '0')}`;
-
-      const newEmp = {
-        id: 'emp-' + Date.now(),
-        employee_code: employeeCode,
-        name: name,
-        position: pos,
-        department: dept,
-        specialty: dept,
-        shift: shift,
-        whatsapp_number: cleanPhone,
-        phone: cleanPhone,
-        salary: salary,
-        hireDate: hireDate,
-        absences: 0,
-        warnings: 0,
-        status: 'Activo'
-      };
-
-      state.administracion_employees.push(newEmp);
-      await saveCatalogDirectly('administracion_employees', state.administracion_employees);
-      await saveAppState(state, { immediate: true });
-
-      // Disparar notificación vía WhatsApp Bridge de forma asíncrona
-      notifyEmployeeWelcome(newEmp);
-
-      renderRrhhEmpleados(container, state);
-      alert(`✅ Colaborador ${name} contratado exitosamente.\n\n📌 Código Asignado: ${employeeCode}\n📲 Notificación formal enviada a: ${cleanPhone}`);
+    } catch (err) {
+      console.error('[RRHH Empleados] Error persistiendo colaborador en Firestore:', err);
+      const errMsg = (err && err.message) ? err.message : String(err);
+      showAdminToast(`❌ Error al guardar en base de datos:\n${errMsg}`, 'error', 6500);
+      alert(`❌ No se pudieron guardar los cambios en la base de datos.\n\nDetalle técnico: ${errMsg}\n\nVerifique su conexión a internet e intente nuevamente.`);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalBtnText;
+      }
     }
-
-    renderRrhhEmpleados(container, state);
   });
 
   const btnCancel = document.getElementById('btn-cancel-employee-edit');
   if (btnCancel) {
     btnCancel.addEventListener('click', () => {
       editingEmployeeId = null;
-      renderRrhhEmpleados(container, state);
+      renderRrhhEmpleados(container, getAppState());
     });
   }
 
@@ -2020,20 +2152,32 @@ function renderRrhhEmpleados(container, state) {
     btnSyncCodes.addEventListener('click', async () => {
       btnSyncCodes.disabled = true;
       btnSyncCodes.textContent = '⏳ Sincronizando...';
-      const modified = backfillEmployeeCodes(state);
-      await saveAppState(state);
-      alert(`✅ Códigos de empleado sincronizados y actualizados correctamente (${(state.administracion_employees || []).length} colaboradores con código asignado en la base de datos).`);
-      renderRrhhEmpleados(container, state);
+      try {
+        const liveState = getAppState();
+        const workingState = { administracion_employees: JSON.parse(JSON.stringify(liveState.administracion_employees || [])) };
+        backfillEmployeeCodes(workingState);
+        await saveCatalogsAtomic({ administracion_employees: workingState.administracion_employees });
+        liveState.administracion_employees = workingState.administracion_employees;
+        showAdminToast(`✅ Códigos sincronizados permanentemente (${liveState.administracion_employees.length} colaboradores).`, 'success');
+        renderRrhhEmpleados(container, liveState);
+      } catch (err) {
+        console.error('[RRHH] Error sincronizando códigos:', err);
+        showAdminToast(`❌ Error al sincronizar códigos: ${err.message || err}`, 'error', 6000);
+        alert(`❌ No se pudieron guardar los códigos en la base de datos.\n\nDetalle: ${err.message || err}`);
+        btnSyncCodes.disabled = false;
+        btnSyncCodes.textContent = '🔄 Sincronizar Códigos';
+      }
     });
   }
 
   container.querySelectorAll('.btn-enroll-face').forEach(btn => {
     btn.addEventListener('click', () => {
+      const liveState = getAppState();
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
+      const emp = (liveState.administracion_employees || []).find(e => e.id === id);
       if (emp) {
-        openFaceEnrollmentModal(emp, state, () => {
-          renderRrhhEmpleados(container, state);
+        openFaceEnrollmentModal(emp, liveState, () => {
+          renderRrhhEmpleados(container, getAppState());
         });
       }
     });
@@ -2042,48 +2186,78 @@ function renderRrhhEmpleados(container, state) {
   container.querySelectorAll('.btn-edit-emp').forEach(btn => {
     btn.addEventListener('click', () => {
       editingEmployeeId = btn.getAttribute('data-id');
-      renderRrhhEmpleados(container, state);
+      renderRrhhEmpleados(container, getAppState());
     });
   });
 
   // Reenviar Código por WhatsApp
   container.querySelectorAll('.btn-resend-whatsapp').forEach(btn => {
     btn.addEventListener('click', () => {
+      const liveState = getAppState();
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
+      const emp = (liveState.administracion_employees || []).find(e => e.id === id);
       if (emp) {
         notifyEmployeeWelcome(emp);
-        alert(`📲 Se disparó el reenvío del código ${emp.employee_code} a ${emp.name} (${emp.whatsapp_number || emp.phone}).`);
+        showAdminToast(`📲 Reenvío de código ${emp.employee_code} enviado a ${emp.name}.`, 'info');
       }
     });
   });
 
   container.querySelectorAll('.btn-add-absence').forEach(btn => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
-      emp.absences = (emp.absences || 0) + 1;
-      saveAppState(state);
-      alert(`Falta registrada para ${emp.name}.`);
-      renderRrhhEmpleados(container, state);
+      const liveState = getAppState();
+      const nextEmployees = JSON.parse(JSON.stringify(liveState.administracion_employees || []));
+      const emp = nextEmployees.find(e => e && e.id === id);
+      if (!emp) return;
+
+      btn.disabled = true;
+      try {
+        emp.absences = (emp.absences || 0) + 1;
+        emp.updatedAt = new Date().toISOString();
+        await saveCatalogsAtomic({ administracion_employees: nextEmployees });
+        liveState.administracion_employees = nextEmployees;
+        showAdminToast(`✅ Falta registrada permanentemente para ${emp.name} (Total: ${emp.absences}).`, 'success');
+        renderRrhhEmpleados(container, liveState);
+      } catch (err) {
+        console.error('[RRHH] Error registrando falta:', err);
+        showAdminToast(`❌ Error al guardar falta: ${err.message || err}`, 'error', 6000);
+        alert(`❌ No se pudo guardar la falta en la base de datos.\n\nDetalle: ${err.message || err}`);
+        btn.disabled = false;
+      }
     });
   });
 
   container.querySelectorAll('.btn-add-warning').forEach(btn => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
-      emp.warnings = (emp.warnings || 0) + 1;
-      saveAppState(state);
-      alert(`Llamada de atención registrada para ${emp.name}.`);
-      renderRrhhEmpleados(container, state);
+      const liveState = getAppState();
+      const nextEmployees = JSON.parse(JSON.stringify(liveState.administracion_employees || []));
+      const emp = nextEmployees.find(e => e && e.id === id);
+      if (!emp) return;
+
+      btn.disabled = true;
+      try {
+        emp.warnings = (emp.warnings || 0) + 1;
+        emp.updatedAt = new Date().toISOString();
+        await saveCatalogsAtomic({ administracion_employees: nextEmployees });
+        liveState.administracion_employees = nextEmployees;
+        showAdminToast(`⚠️ Amonestación guardada permanentemente para ${emp.name} (Total: ${emp.warnings}).`, 'warning');
+        renderRrhhEmpleados(container, liveState);
+      } catch (err) {
+        console.error('[RRHH] Error registrando amonestación:', err);
+        showAdminToast(`❌ Error al guardar amonestación: ${err.message || err}`, 'error', 6000);
+        alert(`❌ No se pudo guardar la amonestación en la base de datos.\n\nDetalle: ${err.message || err}`);
+        btn.disabled = false;
+      }
     });
   });
 
   container.querySelectorAll('.btn-view-emp-resignation').forEach(btn => {
     btn.addEventListener('click', () => {
+      const liveState = getAppState();
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
+      const emp = (liveState.administracion_employees || []).find(e => e.id === id);
       if (emp && emp.resignationDoc) {
         openDocumentViewerModal(emp.resignationDoc);
       }
@@ -2093,22 +2267,74 @@ function renderRrhhEmpleados(container, state) {
   container.querySelectorAll('.btn-fire-emp').forEach(btn => {
     btn.addEventListener('click', async () => {
       const id = btn.getAttribute('data-id');
-      const emp = state.administracion_employees.find(e => e.id === id);
+      const liveState = getAppState();
+      const emp = (liveState.administracion_employees || []).find(e => e && e.id === id);
       if (!emp) return;
-      if (confirm(`¿Confirma dar de baja al empleado ${emp.name}? Esta acción lo retirará de la Gestión de Empleados y de la Nómina.`)) {
-        state.administracion_employees = state.administracion_employees.filter(e => e.id !== id);
+
+      const isNurseEmp = isActiveRosterNurse(emp);
+      const extraMsg = isNurseEmp
+        ? '\n\n📅 Al pertenecer a Enfermería, también será removido automáticamente de asignaciones futuras en el Rol de Turnos (preservando intacto su historial de turnos ya cumplidos).'
+        : '';
+
+      if (!confirm(`¿Confirma dar de baja y eliminar al empleado ${emp.name}? Esta acción lo retirará de la Gestión de Empleados y de la Nómina.${extraMsg}`)) {
+        return;
+      }
+
+      const prevText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = '⏳ Eliminando...';
+
+      try {
+        const empSnapshot = JSON.parse(JSON.stringify(emp));
+        const nextEmployees = JSON.parse(JSON.stringify(liveState.administracion_employees || [])).filter(e => e && e.id !== id);
+
+        // 1. Confirmar atómicamente en Firestore (Empleados + Rol de Turnos) ANTES de limpiar documentos legados
+        const { rosterSync } = await persistEmployeesWithRosterSync(liveState, nextEmployees, {
+          action: 'DELETE',
+          prevEmployee: empSnapshot,
+          nextEmployee: null
+        });
+
+        // 2. Solo tras confirmación exitosa, limpiar posibles documentos individuales legados en segundo plano
         try {
           deleteDoc(doc(db, 'multimedica', id)).catch(() => {});
-          if (emp.employee_code) deleteDoc(doc(db, 'multimedica', emp.employee_code)).catch(() => {});
+          if (empSnapshot.employee_code) deleteDoc(doc(db, 'multimedica', empSnapshot.employee_code)).catch(() => {});
+          removeFromFirestore('administracion_employees', id).catch(() => {});
         } catch (_) {}
-        await removeFromFirestore('administracion_employees', id);
-        await saveCatalogDirectly('administracion_employees', state.administracion_employees);
-        await saveAppState(state, { immediate: true });
-        renderRrhhEmpleados(container, state);
-        alert(`Empleado ${emp.name} ha sido dado de baja.`);
+
+        if (editingEmployeeId === id) {
+          editingEmployeeId = null;
+        }
+
+        renderRrhhEmpleados(container, liveState);
+
+        const syncLine = rosterSync && rosterSync.summary ? `\n📅 ${rosterSync.summary}` : '';
+        showAdminToast(`✅ Colaborador ${empSnapshot.name} dado de baja permanentemente.${syncLine}`, 'success', 5200);
+      } catch (err) {
+        console.error('[RRHH Empleados] Error eliminando colaborador en Firestore:', err);
+        const errMsg = (err && err.message) ? err.message : String(err);
+        showAdminToast(`❌ Error al eliminar colaborador:\n${errMsg}`, 'error', 6500);
+        alert(`❌ No se pudo eliminar el colaborador de la base de datos.\n\nDetalle técnico: ${errMsg}\n\nEl registro permanece intacto. Intente nuevamente.`);
+        btn.disabled = false;
+        btn.textContent = prevText;
       }
     });
   });
+
+  // Escuchar cambios en tiempo real desde otras estaciones sin interrumpir si el usuario está escribiendo
+  if (typeof window !== 'undefined' && !window._rrhhEmployeesSyncBound) {
+    window._rrhhEmployeesSyncBound = true;
+    window.addEventListener('employees-changed', () => {
+      const subArea = document.getElementById('rrhh-subtab-content');
+      const formEl = document.getElementById('admin-employee-form');
+      if (!subArea || !formEl) return;
+      const activeEl = document.activeElement;
+      const isEditingField = activeEl && formEl.contains(activeEl) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl.tagName);
+      if (!isEditingField && editingEmployeeId === null) {
+        renderRrhhEmpleados(subArea, getAppState());
+      }
+    });
+  }
 }
 
 let enrollmentVideoStream = null;
@@ -2212,15 +2438,31 @@ function openFaceEnrollmentModal(emp, state, onComplete) {
   if (btnRemove) {
     btnRemove.addEventListener('click', async () => {
       if (confirm(`¿Deseas eliminar el registro biométrico facial de ${emp.name}?`)) {
-        delete emp.face_descriptor;
-        delete emp.face_photo;
-        delete emp.face_enrolled_at;
-
-        saveAppState(state).catch(console.warn);
-
-        alert(`Biometría facial eliminada para ${emp.name}.`);
-        cleanup();
-        if (onComplete) onComplete();
+        btnRemove.disabled = true;
+        try {
+          const liveState = getAppState();
+          const nextEmployees = JSON.parse(JSON.stringify(liveState.administracion_employees || []));
+          const target = nextEmployees.find(x => x && x.id === emp.id);
+          if (target) {
+            delete target.face_descriptor;
+            delete target.face_photo;
+            delete target.face_enrolled_at;
+            target.updatedAt = new Date().toISOString();
+          }
+          await saveCatalogsAtomic({ administracion_employees: nextEmployees });
+          liveState.administracion_employees = nextEmployees;
+          delete emp.face_descriptor;
+          delete emp.face_photo;
+          delete emp.face_enrolled_at;
+          showAdminToast(`🗑️ Datos biométricos de ${emp.name} eliminados permanentemente.`, 'success');
+          cleanup();
+          if (onComplete) onComplete();
+        } catch (err) {
+          console.error('[RRHH] Error eliminando biometría facial:', err);
+          showAdminToast(`❌ Error al eliminar biometría: ${err.message || err}`, 'error', 6000);
+          alert(`❌ No se pudieron eliminar los datos biométricos en la base de datos.\n\nDetalle: ${err.message || err}`);
+          btnRemove.disabled = false;
+        }
       }
     });
   }
@@ -2292,22 +2534,34 @@ function openFaceEnrollmentModal(emp, state, onComplete) {
         }
       }
 
-      // 3. Asignar al colaborador inmediatamente en memoria
+      // 3. Persistir atómicamente en Firestore antes de cerrar el modal
+      const liveState = getAppState();
+      const nextEmployees = JSON.parse(JSON.stringify(liveState.administracion_employees || []));
+      const target = nextEmployees.find(x => x && x.id === emp.id);
+      if (target) {
+        target.face_photo = photoThumbnail;
+        if (descriptorToSave && descriptorToSave.length === 128) {
+          target.face_descriptor = descriptorToSave;
+        }
+        target.face_enrolled_at = new Date().toISOString();
+        target.updatedAt = new Date().toISOString();
+      }
+      await saveCatalogsAtomic({ administracion_employees: nextEmployees });
+      liveState.administracion_employees = nextEmployees;
+
       emp.face_photo = photoThumbnail;
       if (descriptorToSave && descriptorToSave.length === 128) {
         emp.face_descriptor = descriptorToSave;
       }
       emp.face_enrolled_at = new Date().toISOString();
 
-      // 4. Retroalimentación visual y sonora instantánea
+      // 4. Retroalimentación visual y sonora confirmada
       if (guideEl) guideEl.style.borderColor = '#22c55e';
       if (statusEl) {
-        statusEl.innerHTML = `<span style="color: #22c55e; font-weight: 800; font-size: 0.95rem;">✅ ¡Foto y Rostro de ${emp.name} Guardados!</span>`;
+        statusEl.innerHTML = `<span style="color: #22c55e; font-weight: 800; font-size: 0.95rem;">✅ ¡Foto y Rostro de ${emp.name} Guardados en Base de Datos!</span>`;
       }
       playAttendanceFeedbackSound('success');
-
-      // 5. Guardado asíncrono en Firestore en segundo plano (no bloquea al usuario)
-      saveAppState(state).catch(console.warn);
+      showAdminToast(`✅ Rostro de ${emp.name} guardado permanentemente.`, 'success');
 
       // Cerrar modal rápidamente en 500ms
       setTimeout(() => {
@@ -4596,7 +4850,8 @@ function renderRrhhLiquidaciones(container, state) {
 
       state.administracion_liquidaciones.unshift(newLiq);
 
-      // 2. Dar de baja al empleado en la nómina y colaboradores
+      // 2. Dar de baja al empleado en la nómina, colaboradores y sincronizar Rol de Turnos de Enfermería
+      const prevEmpLiq = JSON.parse(JSON.stringify(emp));
       emp.status = 'Inactivo';
       emp.exitDate = exitDateVal;
       emp.exitReason = reasonVal;
@@ -4605,12 +4860,36 @@ function renderRrhhLiquidaciones(container, state) {
         emp.resignationDoc = tempResignationDoc;
       }
       emp.liquidatedAt = newLiq.createdAt;
+      emp.updatedAt = new Date().toISOString();
 
-      // Sincronizar en Firestore catálogo individual
+      // Sincronizar automáticamente la baja en el Rol de Turnos de Enfermería (preservando historial pasado)
+      const liqRosterSync = syncEmployeeWithNursingRosters(
+        state.administracion_employees,
+        state.administracion_enfermeria_roles,
+        {
+          action: 'UPDATE',
+          prevEmployee: prevEmpLiq,
+          nextEmployee: emp,
+          effectiveDate: exitDateVal
+        }
+      );
+
+      // Guardado atómico de Empleados + Liquidaciones (+ Rol de Turnos si aplica)
       try {
-        const indRef = doc(db, 'administracion_employees', emp.id);
-        setDoc(indRef, { ...emp }, { merge: true }).catch(console.warn);
-      } catch (err) {}
+        const liqAtomicPayload = {
+          administracion_employees: state.administracion_employees,
+          administracion_liquidaciones: state.administracion_liquidaciones
+        };
+        if (liqRosterSync.changed) {
+          liqAtomicPayload.administracion_enfermeria_roles = liqRosterSync.roles;
+        }
+        await saveCatalogsAtomic(liqAtomicPayload);
+      } catch (atomicErr) {
+        console.error('[RRHH Liquidaciones] Error guardando baja atómicamente:', atomicErr);
+        showAdminToast(`❌ Error al guardar liquidación en base de datos: ${atomicErr.message || atomicErr}`, 'error', 6500);
+        alert(`❌ Error al guardar la liquidación en Firestore: ${atomicErr.message || atomicErr}`);
+        return;
+      }
 
       // Depurar inmediatamente nóminas archivadas para excluirlo de la planilla de este mes y posteriores
       purgeAndSanitizePayrolls(state);

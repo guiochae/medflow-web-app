@@ -426,6 +426,7 @@ function dedupeCatalogArray(items) {
 const V2_AUTHORITATIVE_CATALOGS = new Set([
   'medications',
   'encamamiento',
+  'administracion_employees',
   'administracion_enfermeria_cambios',
   'administracion_enfermeria_roles'
 ]);
@@ -569,40 +570,87 @@ async function executeSaveAppStateBatch(state) {
   }
 }
 
+function dispatchCatalogChangedEvent(catalogName, cleanItems) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (catalogName === 'medications') {
+      window.dispatchEvent(new CustomEvent('medications-changed', { detail: { medications: cleanItems } }));
+    } else if (catalogName === 'encamamiento') {
+      window.dispatchEvent(new CustomEvent('encamamiento-changed', { detail: { encamamiento: cleanItems } }));
+    } else if (catalogName === 'emergencias') {
+      window.dispatchEvent(new CustomEvent('emergencias-changed', { detail: { emergencias: cleanItems } }));
+    } else if (catalogName === 'administracion_employees') {
+      window.dispatchEvent(new CustomEvent('employees-changed', { detail: { employees: cleanItems } }));
+    } else if (catalogName === 'administracion_enfermeria_roles') {
+      window.dispatchEvent(new CustomEvent('enfermeria-roles-changed', { detail: { roles: cleanItems } }));
+    }
+  } catch (e) {}
+}
+
+// Guardado ATÓMICO de uno o varios catálogos en un solo WriteBatch de Firestore.
+// Espera confirmación explícita del servidor ANTES de actualizar el estado local y caché,
+// y lanza error descriptivo si falla para que la UI pueda revertir y notificar al usuario.
+export async function saveCatalogsAtomic(catalogMap, options = {}) {
+  const entries = Object.entries(catalogMap || {}).filter(
+    ([name, items]) => Boolean(name) && Array.isArray(items)
+  );
+  if (entries.length === 0) {
+    throw new Error('No se recibieron catálogos válidos para guardar en la base de datos.');
+  }
+
+  const prepared = entries.map(([catalogName, items]) => ({
+    catalogName,
+    cleanItems: JSON.parse(JSON.stringify(dedupeCatalogArray(items)))
+  }));
+
+  const batch = writeBatch(db);
+  const nowTs = Date.now();
+
+  prepared.forEach(({ catalogName, cleanItems }) => {
+    if (V2_AUTHORITATIVE_CATALOGS.has(catalogName)) {
+      const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
+      batch.set(v2Ref, {
+        _collectionType: `catalog_${catalogName}_v2`,
+        items: cleanItems,
+        updatedAt: nowTs
+      });
+    }
+    const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
+    batch.set(docRef, {
+      _collectionType: `catalog_${catalogName}`,
+      items: cleanItems,
+      updatedAt: nowTs
+    });
+  });
+
+  const timeoutMs = options.timeoutMs || 15000;
+  const commitTimeout = new Promise((_, reject) =>
+    setTimeout(() => reject(new Error('Tiempo de espera agotado al conectar con Firestore (verifique su conexión a internet).')), timeoutMs)
+  );
+
+  // Esperar confirmación real de escritura atómica en Firestore ANTES de confirmar en memoria/caché
+  await Promise.race([batch.commit(), commitTimeout]);
+
+  if (!lastSyncedState) lastSyncedState = {};
+  prepared.forEach(({ catalogName, cleanItems }) => {
+    firestoreState[catalogName] = JSON.parse(JSON.stringify(cleanItems));
+    lastSyncedState[catalogName] = JSON.parse(JSON.stringify(cleanItems));
+  });
+  saveStateToLocalCache(true);
+
+  prepared.forEach(({ catalogName, cleanItems }) => {
+    dispatchCatalogChangedEvent(catalogName, cleanItems);
+    console.log(`[Firestore] Catálogo atómico catalog_${catalogName} confirmado con éxito (${cleanItems.length} items).`);
+  });
+
+  return true;
+}
+
 // Guardado directo de un catálogo específico a Cloud Firestore (inmediato, sin debounce ni colisiones de batch)
 export async function saveCatalogDirectly(catalogName, items) {
   try {
     if (!catalogName || !items || !Array.isArray(items)) return false;
-    const cleanItems = JSON.parse(JSON.stringify(dedupeCatalogArray(items)));
-
-    // Sincronizar memoria local, caché local y línea base antes del envío para evitar sobrescrituras por snapshots
-    firestoreState[catalogName] = cleanItems;
-    if (!lastSyncedState) lastSyncedState = {};
-    lastSyncedState[catalogName] = JSON.parse(JSON.stringify(cleanItems));
-    saveStateToLocalCache(true);
-
-    if (V2_AUTHORITATIVE_CATALOGS.has(catalogName)) {
-      const v2Ref = doc(db, 'multimedica', `catalog_${catalogName}_v2`);
-      await setDoc(v2Ref, { _collectionType: `catalog_${catalogName}_v2`, items: cleanItems, updatedAt: Date.now() });
-    }
-    const docRef = doc(db, 'multimedica', `catalog_${catalogName}`);
-    await setDoc(docRef, { _collectionType: `catalog_${catalogName}`, items: cleanItems });
-
-    if (catalogName === 'medications' && typeof window !== 'undefined') {
-      try {
-        window.dispatchEvent(new CustomEvent('medications-changed', { detail: { medications: cleanItems } }));
-      } catch (e) {}
-    } else if (catalogName === 'encamamiento' && typeof window !== 'undefined') {
-      try {
-        window.dispatchEvent(new CustomEvent('encamamiento-changed', { detail: { encamamiento: cleanItems } }));
-      } catch (e) {}
-    } else if (catalogName === 'emergencias' && typeof window !== 'undefined') {
-      try {
-        window.dispatchEvent(new CustomEvent('emergencias-changed', { detail: { emergencias: cleanItems } }));
-      } catch (e) {}
-    }
-
-    console.log(`[Firestore] Catálogo catalog_${catalogName} guardado directamente con éxito (${cleanItems.length} items).`);
+    await saveCatalogsAtomic({ [catalogName]: items });
     return true;
   } catch (err) {
     console.error(`Error guardando directamente catálogo catalog_${catalogName}:`, err);
@@ -1366,7 +1414,7 @@ export function backfillEmployeeCodes(state) {
     anaEmp.phone = anaEmp.phone || '32384885';
     anaEmp.whatsapp_number = anaEmp.whatsapp_number || '+502 3238-4885';
     anaEmp.position = anaEmp.position || 'Recepcionista';
-    anaEmp.department = 'Administración';
+    anaEmp.department = anaEmp.department || 'Administración';
   }
 
   // 2. Encontrar el correlativo más alto existente (EMP-001, EMP-002, ...)

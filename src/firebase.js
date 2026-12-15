@@ -519,6 +519,12 @@ function notifySubscribers() {
       window.dispatchEvent(new CustomEvent('emergencias-changed', {
         detail: { emergencias: firestoreState.emergencias }
       }));
+      window.dispatchEvent(new CustomEvent('employees-changed', {
+        detail: { employees: firestoreState.administracion_employees }
+      }));
+      window.dispatchEvent(new CustomEvent('enfermeria-roles-changed', {
+        detail: { roles: firestoreState.administracion_enfermeria_roles }
+      }));
     } catch (e) {}
 
     updateSubscribers.forEach(cb => {
@@ -677,6 +683,7 @@ export function initRealtimeFirestore(onFirstLoad) {
       let hasCatalogContabilidad = false;
       let hasCatalogCaja = false;
       let hasCatalogEmployees = false;
+      let hasCatalogEmployeesV2 = false;
       let hasCatalogNominas = false;
       let hasCatalogAnticipos = false;
       let hasCatalogLiquidaciones = false;
@@ -764,9 +771,18 @@ export function initRealtimeFirestore(onFirstLoad) {
           autorizacionesList.push(...(dData.items || []));
           return;
         }
+        if (dId === 'catalog_administracion_employees_v2') {
+          hasCatalogEmployeesV2 = true;
+          hasCatalogEmployees = true;
+          employees.length = 0;
+          employees.push(...(dData.items || []));
+          return;
+        }
         if (dId === 'catalog_administracion_employees') {
           hasCatalogEmployees = true;
-          employees.push(...(dData.items || []));
+          if (!hasCatalogEmployeesV2) {
+            employees.push(...(dData.items || []));
+          }
           return;
         }
         if (dId === 'catalog_administracion_nominas') {
@@ -1347,6 +1363,7 @@ export function initRealtimeFirestore(onFirstLoad) {
           let hasCatalogEncamamientoFb = false;
           let hasCatalogEncamamientoV2Fb = false;
           let hasCatalogEmployeesFb = false;
+          let hasCatalogEmployeesV2Fb = false;
           let hasCatalogNominasFb = false;
           let hasCatalogAnticiposFb = false;
           let hasCatalogLiquidacionesFb = false;
@@ -1433,9 +1450,18 @@ export function initRealtimeFirestore(onFirstLoad) {
               autorizacionesList.push(...(dData.items || []));
               return;
             }
+            if (dId === 'catalog_administracion_employees_v2') {
+              hasCatalogEmployeesV2Fb = true;
+              hasCatalogEmployeesFb = true;
+              employees.length = 0;
+              employees.push(...(dData.items || []));
+              return;
+            }
             if (dId === 'catalog_administracion_employees') {
               hasCatalogEmployeesFb = true;
-              employees.push(...(dData.items || []));
+              if (!hasCatalogEmployeesV2Fb) {
+                employees.push(...(dData.items || []));
+              }
               return;
             }
             if (dId === 'catalog_administracion_nominas') {
