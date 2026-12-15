@@ -596,6 +596,10 @@ export async function saveCatalogDirectly(catalogName, items) {
       try {
         window.dispatchEvent(new CustomEvent('encamamiento-changed', { detail: { encamamiento: cleanItems } }));
       } catch (e) {}
+    } else if (catalogName === 'emergencias' && typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('emergencias-changed', { detail: { emergencias: cleanItems } }));
+      } catch (e) {}
     }
 
     console.log(`[Firestore] Catálogo catalog_${catalogName} guardado directamente con éxito (${cleanItems.length} items).`);

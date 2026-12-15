@@ -516,6 +516,9 @@ function notifySubscribers() {
       window.dispatchEvent(new CustomEvent('encamamiento-changed', {
         detail: { encamamiento: firestoreState.encamamiento }
       }));
+      window.dispatchEvent(new CustomEvent('emergencias-changed', {
+        detail: { emergencias: firestoreState.emergencias }
+      }));
     } catch (e) {}
 
     updateSubscribers.forEach(cb => {

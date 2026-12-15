@@ -1,5 +1,5 @@
 // src/modules/emergencias.js
-import { getAppState, saveAppState, getActivePatientId, setActivePatientId, router } from '../main.js';
+import { getAppState, saveAppState, saveCatalogDirectly, getActivePatientId, setActivePatientId, router } from '../main.js';
 import { removeDocument, firestoreState } from '../firebase.js';
 import { renderAdmissionForm } from './encamamiento.js';
 import { showAdmissionReportsModal, generateAndPrintAdmissionReports } from './admissionReports.js';
@@ -80,6 +80,259 @@ let tempNurseSupplies = [];
 
 // Pestaña activa en la consola ('evolucion', 'enfermeria', 'cuenta', 'egreso')
 let activeTab = 'evolucion';
+// Control para mostrar explícitamente el tablero general de las 3 camas de emergencia
+let forceEmergBedsOverview = false;
+
+const FIXED_EMERGENCY_BEDS = ['Cama 1', 'Cama 2', 'Cama 3'];
+
+function calcEmergAgeDisplay(birthdate) {
+  if (!birthdate) return 'N/D';
+  const dob = new Date(birthdate);
+  if (isNaN(dob.getTime())) return 'N/D';
+  return `${Math.abs(new Date(Date.now() - dob.getTime()).getUTCFullYear() - 1970)} años`;
+}
+
+function getEmergTriageMeta(triageColor) {
+  const t = String(triageColor || '').toLowerCase();
+  if (t === 'rojo') return { label: 'ROJO · Emergencia', color: '#ef4444', badgeBg: '#ef4444', badgeText: '#ffffff', softBg: 'rgba(239, 68, 68, 0.08)', softBorder: 'rgba(239, 68, 68, 0.28)' };
+  if (t === 'naranja') return { label: 'NARANJA · Muy Urgente', color: '#f97316', badgeBg: '#f97316', badgeText: '#ffffff', softBg: 'rgba(249, 115, 22, 0.08)', softBorder: 'rgba(249, 115, 22, 0.28)' };
+  if (t === 'amarillo') return { label: 'AMARILLO · Urgente', color: '#eab308', badgeBg: '#eab308', badgeText: '#111827', softBg: 'rgba(234, 179, 8, 0.10)', softBorder: 'rgba(234, 179, 8, 0.35)' };
+  if (t === 'verde') return { label: 'VERDE · Menor', color: '#22c55e', badgeBg: '#22c55e', badgeText: '#ffffff', softBg: 'rgba(34, 197, 94, 0.08)', softBorder: 'rgba(34, 197, 94, 0.28)' };
+  if (t === 'azul') return { label: 'AZUL · No Urgente', color: '#3b82f6', badgeBg: '#3b82f6', badgeText: '#ffffff', softBg: 'rgba(59, 130, 246, 0.08)', softBorder: 'rgba(59, 130, 246, 0.28)' };
+  return { label: 'Prioridad', color: '#dc2626', badgeBg: '#dc2626', badgeText: '#ffffff', softBg: 'rgba(220, 38, 38, 0.07)', softBorder: 'rgba(220, 38, 38, 0.25)' };
+}
+
+function normalizeBedKey(bedName) {
+  return String(bedName || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+}
+
+function buildEmergencyBedsSectionHtml(state) {
+  const activeEmergs = (state.emergencias || []).filter(e => e && e.status === 'Activo');
+
+  // Mapear las 3 camas fijas con su paciente activo si existe
+  const matchedIds = new Set();
+  const bedSlots = FIXED_EMERGENCY_BEDS.map(bedLabel => {
+    const normLabel = normalizeBedKey(bedLabel);
+    const activeForBed = activeEmergs.find(e => normalizeBedKey(e.bedName) === normLabel);
+    if (activeForBed) matchedIds.add(activeForBed.id);
+    return { bedLabel, activeEmerg: activeForBed || null };
+  });
+
+  // Incluir cualquier registro activo adicional cuyo nombre de cama no coincida con Cama 1/2/3
+  activeEmergs.forEach(e => {
+    if (!matchedIds.has(e.id)) {
+      bedSlots.push({ bedLabel: e.bedName || 'Emergencia', activeEmerg: e });
+    }
+  });
+
+  const occupiedCount = activeEmergs.length;
+  const availableCount = Math.max(0, FIXED_EMERGENCY_BEDS.length - bedSlots.slice(0, FIXED_EMERGENCY_BEDS.length).filter(s => s.activeEmerg).length);
+
+  return `
+    <div class="glass-card" style="padding: 1.25rem; border-top: 3px solid var(--accent-danger);">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border-color);">
+        <div>
+          <h2 style="margin: 0; font-family: var(--font-heading); font-size: 1.2rem; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+            <span>🚨</span> Camas de Emergencia y Observación (3 Camas)
+          </h2>
+          <p style="margin: 3px 0 0 0; font-size: 0.8rem; color: var(--text-muted);">
+            Haz clic en cualquier cama ocupada para abrir el expediente de urgencia, o en una cama libre para registrar un nuevo ingreso.
+          </p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span style="background: rgba(239, 68, 68, 0.14); color: #dc2626; border: 1px solid rgba(239, 68, 68, 0.35); padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+            🚨 ${occupiedCount} Ocupada${occupiedCount === 1 ? '' : 's'}
+          </span>
+          <span style="background: rgba(16, 185, 129, 0.14); color: #059669; border: 1px solid rgba(16, 185, 129, 0.35); padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+            ✅ ${availableCount} Disponible${availableCount === 1 ? '' : 's'}
+          </span>
+          <button class="btn btn-primary btn-small" id="btn-emerg-dashboard-new-admission" style="font-size: 0.78rem; padding: 6px 12px; background: var(--accent-danger); border: none;">
+            ➕ Nuevo Ingreso
+          </button>
+        </div>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem;">
+        ${bedSlots.map(slot => {
+          const emerg = slot.activeEmerg;
+          if (!emerg) {
+            return `
+              <div class="emerg-bed-card emerg-bed-free" data-free-bed="${slot.bedLabel}" style="
+                background: rgba(16, 185, 129, 0.05);
+                border: 1px dashed rgba(16, 185, 129, 0.45);
+                border-top: 4px solid #10b981;
+                border-radius: var(--radius-sm);
+                padding: 1rem;
+                display: flex;
+                flex-direction: column;
+                justify-content: space-between;
+                gap: 10px;
+                min-height: 235px;
+                cursor: pointer;
+                transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+              ">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+                  <span style="background: linear-gradient(135deg, #047857, #10b981); color: #ffffff; padding: 3px 9px; border-radius: 6px; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.2px;">
+                    🟢 ${slot.bedLabel}
+                  </span>
+                  <span style="background: rgba(16, 185, 129, 0.15); color: #047857; border: 1px solid rgba(16, 185, 129, 0.35); padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 800;">
+                    Disponible
+                  </span>
+                </div>
+
+                <div style="text-align: center; padding: 1.15rem 0.5rem;">
+                  <div style="font-size: 2rem; margin-bottom: 6px;">🛏️</div>
+                  <div style="font-size: 0.92rem; font-weight: 800; color: #059669;">Cama Libre</div>
+                  <div style="font-size: 0.76rem; color: var(--text-muted); margin-top: 3px;">
+                    Lista para recibir paciente en urgencias u observación.
+                  </div>
+                </div>
+
+                <div style="padding-top: 8px; border-top: 1px dashed rgba(16, 185, 129, 0.3);">
+                  <button type="button" class="btn btn-secondary btn-small btn-admit-to-bed" data-bed-name="${slot.bedLabel}" style="font-size: 0.75rem; padding: 5px 10px; width: 100%; justify-content: center; border-color: rgba(16, 185, 129, 0.45); color: #047857;">
+                    ➕ Ingresar en ${slot.bedLabel}
+                  </button>
+                </div>
+              </div>
+            `;
+          }
+
+          const pObj = (state.patients || []).find(p => p.id === emerg.patientId) || {};
+          const pName = pObj.name || emerg.patientName || 'Paciente';
+          const ageText = calcEmergAgeDisplay(pObj.birthdate || pObj.birthDate);
+          const genderText = pObj.gender || pObj.sex || '';
+          const dpiText = pObj.dpi || 'N/D';
+          const hoursIn = Math.max(1, Math.ceil((Date.now() - new Date(emerg.admissionDate).getTime()) / (1000 * 60 * 60)));
+          const stayLabel = hoursIn >= 24 ? `Día ${Math.ceil(hoursIn / 24)} (${hoursIn}h)` : `${hoursIn} h`;
+          const admFormatted = emerg.admissionDate
+            ? new Date(emerg.admissionDate).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' })
+            : 'N/D';
+          const triageMeta = getEmergTriageMeta(emerg.triageColor);
+
+          const v = emerg.initialVitals || null;
+          const vitalsParts = [];
+          if (v) {
+            if (v.bp_systolic && v.bp_diastolic) vitalsParts.push(`PA ${v.bp_systolic}/${v.bp_diastolic}`);
+            if (v.heart_rate) vitalsParts.push(`FC ${v.heart_rate}`);
+            if (v.oxygen) vitalsParts.push(`SpO2 ${v.oxygen}%`);
+            if (v.temp) vitalsParts.push(`T ${v.temp}°C`);
+          }
+
+          return `
+            <div class="emerg-bed-card emerg-bed-occupied" data-patient-id="${emerg.patientId}" data-triage-color="${triageMeta.color}" style="
+              background: var(--bg-card);
+              border: 1px solid var(--border-color);
+              border-top: 4px solid ${triageMeta.color};
+              border-radius: var(--radius-sm);
+              padding: 1rem;
+              display: flex;
+              flex-direction: column;
+              gap: 8px;
+              min-height: 235px;
+              cursor: pointer;
+              box-shadow: var(--shadow-sm);
+              transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+            ">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <span style="background: linear-gradient(135deg, #991b1b, #dc2626); color: #ffffff; padding: 3px 9px; border-radius: 6px; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.2px;">
+                  🚨 ${slot.bedLabel}
+                </span>
+                <div style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap;">
+                  <span style="background: ${triageMeta.badgeBg}; color: ${triageMeta.badgeText}; padding: 2px 7px; border-radius: 999px; font-size: 0.67rem; font-weight: 800;">
+                    ${triageMeta.label}
+                  </span>
+                  <span style="background: rgba(245, 158, 11, 0.16); color: #b45309; border: 1px solid rgba(245, 158, 11, 0.4); padding: 2px 7px; border-radius: 999px; font-size: 0.68rem; font-weight: 800;">
+                    ⏱️ ${stayLabel}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div style="font-size: 0.98rem; font-weight: 800; color: var(--text-primary); line-height: 1.25;">
+                  ${pName}
+                </div>
+                <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 2px;">
+                  ${ageText}${genderText ? ` &bull; ${genderText}` : ''} &bull; DPI: ${dpiText}
+                </div>
+              </div>
+
+              <div style="background: ${triageMeta.softBg}; border: 1px solid ${triageMeta.softBorder}; border-radius: 6px; padding: 7px 9px; font-size: 0.78rem; line-height: 1.35;">
+                <div style="color: var(--text-muted); font-size: 0.68rem; font-weight: 700; text-transform: uppercase;">🩺 Motivo de Consulta / Triage</div>
+                <div style="color: var(--text-primary); font-weight: 700; margin-top: 2px;">${emerg.admissionReason || 'No especificado'}</div>
+              </div>
+
+              <div style="display: flex; flex-direction: column; gap: 3px; font-size: 0.76rem; color: var(--text-muted);">
+                <div>👨‍⚕️ <strong>Médico:</strong> <span style="color: var(--text-primary);">${emerg.doctorName || 'No asignado'}</span></div>
+                <div>📅 <strong>Ingreso:</strong> <span style="color: var(--text-primary);">${admFormatted}</span></div>
+                ${vitalsParts.length > 0 ? `
+                  <div>💓 <strong>Signos:</strong> <span style="color: var(--text-primary);">${vitalsParts.join(' · ')}</span></div>
+                ` : ''}
+                <div>💰 <strong>Estancia:</strong> <span style="color: var(--accent-primary); font-weight: 700;">Q${parseFloat(emerg.stayCost || 0).toFixed(2)}</span></div>
+              </div>
+
+              <div style="margin-top: auto; padding-top: 8px; border-top: 1px dashed var(--border-color); display: flex; justify-content: flex-end;">
+                <button type="button" class="btn btn-secondary btn-small btn-open-emerg-patient" data-patient-id="${emerg.patientId}" style="font-size: 0.74rem; padding: 4px 10px; width: 100%; justify-content: center;">
+                  📂 Abrir Expediente de Emergencia
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    </div>
+  `;
+}
+
+function bindEmergencyBedsSectionEvents(dashboardArea) {
+  if (!dashboardArea) return;
+
+  const btnNewAdm = dashboardArea.querySelector('#btn-emerg-dashboard-new-admission');
+  if (btnNewAdm) {
+    btnNewAdm.addEventListener('click', () => {
+      renderEmergAdmissionForm();
+    });
+  }
+
+  dashboardArea.querySelectorAll('.emerg-bed-occupied').forEach(card => {
+    const triageColor = card.getAttribute('data-triage-color') || '#dc2626';
+    card.addEventListener('mouseenter', () => {
+      card.style.transform = 'translateY(-2px)';
+      card.style.boxShadow = 'var(--shadow-md)';
+      card.style.borderColor = triageColor;
+    });
+    card.addEventListener('mouseleave', () => {
+      card.style.transform = 'none';
+      card.style.boxShadow = 'var(--shadow-sm)';
+      card.style.borderColor = 'var(--border-color)';
+    });
+    card.addEventListener('click', () => {
+      const pId = card.getAttribute('data-patient-id');
+      if (pId) {
+        forceEmergBedsOverview = false;
+        setActivePatientId(pId);
+        renderEmergPatientList();
+        renderEmergDashboard();
+      }
+    });
+  });
+
+  dashboardArea.querySelectorAll('.emerg-bed-free').forEach(card => {
+    card.addEventListener('mouseenter', () => {
+      card.style.transform = 'translateY(-2px)';
+      card.style.boxShadow = 'var(--shadow-md)';
+      card.style.borderColor = '#10b981';
+    });
+    card.addEventListener('mouseleave', () => {
+      card.style.transform = 'none';
+      card.style.boxShadow = 'none';
+      card.style.borderColor = 'rgba(16, 185, 129, 0.45)';
+    });
+    card.addEventListener('click', () => {
+      const bedName = card.getAttribute('data-free-bed');
+      renderEmergAdmissionForm(null, bedName);
+    });
+  });
+}
 
 // Dictado por voz continuo en emergencias con control manual
 let activeEmergDictation = null;
@@ -335,11 +588,17 @@ export function renderEmergencias(container) {
   }
 
   // 2. Renderizar Estructura del Módulo
+  const activeEmergCount = (state.emergencias || []).filter(e => e && e.status === 'Activo').length;
   container.innerHTML = `
     <div class="module-header">
       <div class="module-title">
         <h1>🚨 Emergencias y Observación</h1>
         <p>Atención inmediata, control de triage, estancia corta, evolución médica, notas de enfermería y traslado a encamamiento.</p>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <button class="btn btn-secondary btn-small" id="btn-view-emerg-beds-board" style="font-size: 0.82rem; padding: 8px 14px; display: inline-flex; align-items: center; gap: 6px;">
+          🚨 Panel de Camas (<strong id="header-emerg-beds-count">${activeEmergCount}/3</strong>)
+        </button>
       </div>
     </div>
 
@@ -373,7 +632,15 @@ export function renderEmergencias(container) {
     </div>
   `;
 
-  // Bind Sidebar Events
+  // Bind Header & Sidebar Events
+  const btnEmergBedsBoard = document.getElementById('btn-view-emerg-beds-board');
+  if (btnEmergBedsBoard) {
+    btnEmergBedsBoard.addEventListener('click', () => {
+      forceEmergBedsOverview = true;
+      renderEmergDashboard();
+    });
+  }
+
   const searchInput = document.getElementById('emerg-patient-search');
   const filterSelect = document.getElementById('emerg-sidebar-filter');
   
@@ -381,8 +648,36 @@ export function renderEmergencias(container) {
   if (filterSelect) filterSelect.addEventListener('change', () => renderEmergPatientList());
 
   document.getElementById('btn-trigger-new-emerg').addEventListener('click', () => {
+    forceEmergBedsOverview = false;
     renderEmergAdmissionForm();
   });
+
+  // Escuchar cambios en tiempo real de emergencias desde Firestore
+  if (typeof window !== 'undefined' && !window._emergenciasSyncListenerAttached) {
+    window._emergenciasSyncListenerAttached = true;
+    window.addEventListener('emergencias-changed', () => {
+      const dash = document.getElementById('emerg-dashboard-area');
+      if (!dash) return;
+      const latestState = getAppState();
+      const countEl = document.getElementById('header-emerg-beds-count');
+      if (countEl) {
+        const activeNow = (latestState.emergencias || []).filter(e => e && e.status === 'Activo').length;
+        countEl.textContent = `${activeNow}/3`;
+      }
+      renderEmergPatientList();
+      const activeForm = dash.querySelector('#emerg-admission-form, #emerg-discharge-form, #emerg-evolution-form, #emerg-nursing-form');
+      if (!activeForm) {
+        renderEmergDashboard();
+      }
+    });
+  }
+
+  // Si el paciente activo global no está en emergencias, abrir directo en el tablero visual de las 3 camas
+  const currentActiveId = getActivePatientId();
+  const isCurrentActiveEmerg = currentActiveId && (state.emergencias || []).some(e => e && e.patientId === currentActiveId && e.status === 'Activo');
+  if (!isCurrentActiveEmerg) {
+    forceEmergBedsOverview = true;
+  }
 
   renderEmergPatientList();
   renderEmergDashboard();
@@ -463,6 +758,7 @@ function renderEmergPatientList() {
     `;
 
     li.addEventListener('click', () => {
+      forceEmergBedsOverview = false;
       setActivePatientId(p.id);
       renderEmergPatientList();
       renderEmergDashboard();
@@ -492,19 +788,16 @@ function renderEmergDashboard() {
   const dashboardArea = document.getElementById('emerg-dashboard-area');
   if (!dashboardArea) return;
 
-  const activeId = getActivePatientId();
-  const patient = state.patients.find(p => p.id === activeId);
+  const activeBedsCount = (state.emergencias || []).filter(e => e && e.status === 'Activo').length;
+  const headerCountEl = document.getElementById('header-emerg-beds-count');
+  if (headerCountEl) headerCountEl.textContent = `${activeBedsCount}/3`;
 
-  if (!patient) {
-    dashboardArea.innerHTML = `
-      <div class="glass-card" style="text-align: center; padding: 5rem 2rem;">
-        <span style="font-size: 3.5rem;">🚨</span>
-        <h2 style="margin-top: 1rem; font-family: var(--font-heading);">Consola de Emergencia y Observación</h2>
-        <p style="color: var(--text-muted); margin-top: 0.5rem; max-width: 450px; margin-left: auto; margin-right: auto; line-height: 1.5;">
-          Selecciona un paciente de la barra lateral para ver su estado clínico de urgencia o presiona "Iniciar Ingreso Emergencia".
-        </p>
-      </div>
-    `;
+  const activeId = getActivePatientId();
+  const patient = (state.patients || []).find(p => p.id === activeId);
+
+  if (forceEmergBedsOverview || !patient) {
+    dashboardArea.innerHTML = buildEmergencyBedsSectionHtml(state);
+    bindEmergencyBedsSectionEvents(dashboardArea);
     return;
   }
 
@@ -530,9 +823,12 @@ function renderEmergDashboard() {
                 <span><strong>Estado Actual:</strong> <strong style="color: var(--accent-success);">Sin ingreso activo (Dado de alta)</strong></span>
               </div>
             </div>
-            <button class="btn btn-danger" id="btn-start-emerg-direct" style="background: var(--accent-danger); border: none; padding: 10px 16px; font-weight: bold; display: flex; align-items: center; gap: 8px;">
-              <span>🚨</span> Iniciar Nuevo Ingreso a Emergencia
-            </button>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+              <button class="btn btn-secondary btn-small" id="btn-back-to-emerg-beds-hist" style="display: flex; align-items: center; gap: 6px;">← Panel de Camas (${activeBedsCount}/3)</button>
+              <button class="btn btn-danger" id="btn-start-emerg-direct" style="background: var(--accent-danger); border: none; padding: 10px 16px; font-weight: bold; display: flex; align-items: center; gap: 8px;">
+                <span>🚨</span> Iniciar Nuevo Ingreso a Emergencia
+              </button>
+            </div>
           </div>
         </div>
 
@@ -710,6 +1006,14 @@ function renderEmergDashboard() {
         });
       });
 
+      const btnBackHist = document.getElementById('btn-back-to-emerg-beds-hist');
+      if (btnBackHist) {
+        btnBackHist.addEventListener('click', () => {
+          forceEmergBedsOverview = true;
+          renderEmergDashboard();
+        });
+      }
+
       document.getElementById('btn-start-emerg-direct').addEventListener('click', () => {
         renderEmergAdmissionForm(patient.id);
       });
@@ -717,21 +1021,30 @@ function renderEmergDashboard() {
     }
 
     dashboardArea.innerHTML = `
-      <div class="glass-card" style="text-align: center; padding: 4rem 2rem; border-top: 3px solid var(--accent-danger);">
-        <span style="font-size: 3rem;">🩺</span>
-        <h2 style="margin-top: 1rem; font-family: var(--font-heading); color: var(--text-primary);">${patient.name}</h2>
-        <p style="color: var(--text-muted); margin-top: 0.5rem; max-width: 450px; margin-left: auto; margin-right: auto; line-height: 1.4; margin-bottom: 1.5rem;">
-          Este paciente no tiene una ficha de urgencia u observación activa ni atenciones previas archivadas.
-        </p>
-        <button class="btn btn-danger" id="btn-start-emerg-direct" style="background: var(--accent-danger); border: none;">
-          🚨 Iniciar Ingreso a Emergencia
-        </button>
+      <div style="display: flex; flex-direction: column; gap: 1.25rem;">
+        <div class="glass-card" style="padding: 1.5rem; border-top: 3px solid var(--accent-danger); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <span style="font-size: 2.2rem;">🩺</span>
+            <div>
+              <h2 style="margin: 0; font-family: var(--font-heading); color: var(--text-primary); font-size: 1.2rem;">${patient.name}</h2>
+              <p style="color: var(--text-muted); margin: 3px 0 0 0; font-size: 0.84rem;">
+                Este paciente no tiene una ficha de urgencia u observación activa ni atenciones previas archivadas.
+              </p>
+            </div>
+          </div>
+          <button class="btn btn-danger" id="btn-start-emerg-direct" style="background: var(--accent-danger); border: none;">
+            🚨 Iniciar Ingreso a Emergencia
+          </button>
+        </div>
+
+        ${buildEmergencyBedsSectionHtml(state)}
       </div>
     `;
 
     document.getElementById('btn-start-emerg-direct').addEventListener('click', () => {
       renderEmergAdmissionForm(patient.id);
     });
+    bindEmergencyBedsSectionEvents(dashboardArea);
     return;
   }
 
@@ -764,6 +1077,7 @@ function renderEmergDashboard() {
           </div>
         </div>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
+          <button class="btn btn-secondary btn-small" id="btn-back-to-emerg-beds" style="display: flex; align-items: center; gap: 6px;">← Panel de Camas (${activeBedsCount}/3)</button>
           <button class="btn btn-secondary btn-small" id="btn-print-emerg-reports" style="display: flex; align-items: center; gap: 6px;">🖨️ Reportes de Ingreso</button>
           <button class="btn btn-danger btn-small" id="btn-trigger-discharge" style="background: var(--accent-danger); border: none;">🏥 Cierre / Alta / Traslado</button>
           <button class="btn btn-small" id="btn-delete-active-emerg" style="background: #991b1b; color: #ffffff; border: 1px solid rgba(239,68,68,0.4); display: flex; align-items: center; gap: 6px; font-weight: bold; padding: 6px 12px; cursor: pointer; border-radius: var(--radius-sm);" title="Eliminar este ingreso de emergencias y liberar cama">
@@ -795,6 +1109,14 @@ function renderEmergDashboard() {
   });
 
   // Bind Header Buttons
+  const btnBackToBeds = document.getElementById('btn-back-to-emerg-beds');
+  if (btnBackToBeds) {
+    btnBackToBeds.addEventListener('click', () => {
+      forceEmergBedsOverview = true;
+      renderEmergDashboard();
+    });
+  }
+
   document.getElementById('btn-print-emerg-reports').addEventListener('click', () => {
     showAdmissionReportsModal(activeEmerg, patient, 'emergencias');
   });
@@ -819,18 +1141,18 @@ function renderEmergDashboard() {
 }
 
 // 5. Formulario de Ingreso a Emergencias
-function renderEmergAdmissionForm(targetPatientId = null) {
+function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null) {
   stopAnyActiveEmergDictation();
   const state = getAppState();
   const dashboardArea = document.getElementById('emerg-dashboard-area');
   if (!dashboardArea) return;
 
   // Camas fijas (1, 2, 3)
-  const beds = ['Cama 1', 'Cama 2', 'Cama 3'];
+  const beds = FIXED_EMERGENCY_BEDS;
   const activeEmergs = state.emergencias || [];
   
   // Analizar disponibilidad de camas
-  const occupiedBeds = activeEmergs.filter(e => e.status === 'Activo').map(e => e.bedName);
+  const occupiedBeds = activeEmergs.filter(e => e.status === 'Activo').map(e => normalizeBedKey(e.bedName));
 
   dashboardArea.innerHTML = `
     <div class="glass-card" style="padding: 1.5rem; border-top: 3px solid var(--accent-danger);">
@@ -849,8 +1171,9 @@ function renderEmergAdmissionForm(targetPatientId = null) {
             <label>Cama de Emergencia</label>
             <select id="adm-bed" required style="width: 100%; padding: 8px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); background: var(--bg-card); color: var(--text-primary);">
               ${beds.map(bed => {
-                const isOccupied = occupiedBeds.includes(bed);
-                return `<option value="${bed}" ${isOccupied ? 'disabled style="color:var(--text-muted); font-style:italic;"' : ''}>${bed} ${isOccupied ? '(Ocupada ❌)' : '(Disponible  )'}</option>`;
+                const isOccupied = occupiedBeds.includes(normalizeBedKey(bed));
+                const isPreselected = !isOccupied && preselectedBed && normalizeBedKey(preselectedBed) === normalizeBedKey(bed);
+                return `<option value="${bed}" ${isOccupied ? 'disabled style="color:var(--text-muted); font-style:italic;"' : ''} ${isPreselected ? 'selected' : ''}>${bed} ${isOccupied ? '(Ocupada ❌)' : '(Disponible ✅)'}</option>`;
               }).join('')}
             </select>
           </div>
@@ -1042,8 +1365,10 @@ function renderEmergAdmissionForm(targetPatientId = null) {
     state.emergencias = state.emergencias || [];
     state.emergencias.unshift(emergRecord);
 
+    forceEmergBedsOverview = false;
     setActivePatientId(pId);
-    saveAppState(state);
+    saveCatalogDirectly('emergencias', state.emergencias);
+    saveAppState(state, { immediate: true });
 
     alert(`Ingreso a Emergencia completado para el paciente ${patientObj.name} en la ${bedName}`);
     renderEmergencias(document.getElementById('module-container'));
@@ -2461,7 +2786,8 @@ function renderDischargeForm(activeEmerg, patient) {
     patientObj.billingHistory = patientObj.billingHistory || [];
     patientObj.billingHistory.unshift(newBill);
 
-    saveAppState(state);
+    saveCatalogDirectly('emergencias', state.emergencias);
+    saveAppState(state, { immediate: true });
 
     alert(`Paciente ${patient.name} trasladado. Se envió la pre-factura de Emergencia por valor de Q${grandTotal.toFixed(2)} a Caja.`);
 
@@ -2552,9 +2878,11 @@ function renderDischargeForm(activeEmerg, patient) {
     patientObj.billingHistory = patientObj.billingHistory || [];
     patientObj.billingHistory.unshift(newBill);
 
-    saveAppState(state);
+    saveCatalogDirectly('emergencias', state.emergencias);
+    saveAppState(state, { immediate: true });
 
     alert(`Alta autorizada para ${patient.name}. La pre-factura por valor de Q${grandTotal.toFixed(2)} ha sido enviada al módulo de Facturación.`);
+    forceEmergBedsOverview = true;
     renderEmergencias(document.getElementById('module-container'));
   });
 
@@ -2730,7 +3058,8 @@ export async function deleteEmergencyAdmission(emergId) {
 
   // 7. Guardar cambios en Firestore y caché local
   try {
-    await saveAppState(state);
+    await saveCatalogDirectly('emergencias', state.emergencias);
+    await saveAppState(state, { immediate: true });
   } catch (err) {
     console.warn("Aviso al sincronizar appState tras eliminación:", err);
   }
@@ -2738,6 +3067,7 @@ export async function deleteEmergencyAdmission(emergId) {
   alert(`El ingreso a Emergencias de ${emerg.patientName} (${emerg.bedName || 'Emergencia'}) ha sido eliminado exitosamente.`);
 
   // 8. Refrescar listado y consola
+  forceEmergBedsOverview = true;
   renderEmergPatientList();
   renderEmergDashboard();
 }
