@@ -1,4 +1,4 @@
-import { getAppState, saveAppState, getActivePatientId, setActivePatientId } from '../main.js';
+import { getAppState, saveAppState, saveCatalogDirectly, getActivePatientId, setActivePatientId } from '../main.js';
 import { showAdmissionReportsModal, generateAndPrintAdmissionReports } from './admissionReports.js';
 
 function enrichMedication(m) {
@@ -73,6 +73,200 @@ let tempImgs = [];
 
 // Vista activa dentro de la pestaña del paciente encamado ('evolucion', 'enfermeria', 'signos', 'cuenta')
 let activeTab = 'evolucion';
+// Control para mostrar explícitamente el tablero general de camas ocupadas
+let forceBedsOverview = false;
+
+function calcPatientAgeDisplay(birthdate) {
+  if (!birthdate) return 'N/D';
+  const dob = new Date(birthdate);
+  if (isNaN(dob.getTime())) return 'N/D';
+  return `${Math.abs(new Date(Date.now() - dob.getTime()).getUTCFullYear() - 1970)} años`;
+}
+
+function buildOccupiedBedsSectionHtml(state) {
+  const activeHosps = (state.encamamiento || [])
+    .filter(h => h && h.status === 'Activo')
+    .sort((a, b) => String(a.roomName || '').localeCompare(String(b.roomName || ''), 'es', { numeric: true }));
+
+  const allRooms = getHospitalRooms(state);
+  const normalizedRoomNames = [];
+  const seenRoomNorm = new Set();
+  allRooms.forEach(r => {
+    const norm = String(r.name || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    if (norm && !seenRoomNorm.has(norm)) {
+      seenRoomNorm.add(norm);
+      normalizedRoomNames.push(r.name);
+    }
+  });
+  const totalBeds = Math.max(normalizedRoomNames.length, 6);
+  const occupiedCount = activeHosps.length;
+  const availableCount = Math.max(0, totalBeds - occupiedCount);
+
+  const occupiedNormNames = new Set(
+    activeHosps.map(h => String(h.roomName || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim())
+  );
+  const freeRooms = normalizedRoomNames.filter(rName => {
+    const norm = String(rName || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    return !occupiedNormNames.has(norm);
+  });
+
+  return `
+    <div class="glass-card" style="padding: 1.25rem; border-top: 3px solid var(--accent-primary);">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 1rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--border-color);">
+        <div>
+          <h2 style="margin: 0; font-family: var(--font-heading); font-size: 1.2rem; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+            <span>🛏️</span> Camas Ocupadas en Encamamiento
+          </h2>
+          <p style="margin: 3px 0 0 0; font-size: 0.8rem; color: var(--text-muted);">
+            Haz clic en cualquier recuadro para abrir el expediente completo del paciente hospitalizado.
+          </p>
+        </div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+          <span style="background: rgba(2, 132, 199, 0.14); color: #0284c7; border: 1px solid rgba(2, 132, 199, 0.35); padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+            🛌 ${occupiedCount} Ocupada${occupiedCount === 1 ? '' : 's'}
+          </span>
+          <span style="background: rgba(16, 185, 129, 0.14); color: #059669; border: 1px solid rgba(16, 185, 129, 0.35); padding: 4px 10px; border-radius: 999px; font-size: 0.78rem; font-weight: 700;">
+            ✅ ${availableCount} Disponible${availableCount === 1 ? '' : 's'}
+          </span>
+          <button class="btn btn-primary btn-small" id="btn-dashboard-new-admission" style="font-size: 0.78rem; padding: 6px 12px;">
+            ➕ Nuevo Ingreso
+          </button>
+        </div>
+      </div>
+
+      ${occupiedCount === 0 ? `
+        <div style="text-align: center; padding: 2.25rem 1.25rem; background: rgba(16, 185, 129, 0.06); border: 1px dashed rgba(16, 185, 129, 0.45); border-radius: var(--radius-sm);">
+          <div style="font-size: 2.5rem; margin-bottom: 0.5rem;">✅</div>
+          <h3 style="margin: 0; color: #059669; font-family: var(--font-heading); font-size: 1.05rem;">
+            Todas las habitaciones se encuentran disponibles
+          </h3>
+          <p style="margin: 6px auto 14px auto; font-size: 0.84rem; color: var(--text-muted); max-width: 440px;">
+            Actualmente no hay camas ocupadas en el área de encamamiento.
+          </p>
+          <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-bottom: 14px;">
+            ${freeRooms.map(rName => `
+              <span style="background: rgba(16, 185, 129, 0.12); color: #047857; border: 1px solid rgba(16, 185, 129, 0.3); padding: 4px 10px; border-radius: 6px; font-size: 0.76rem; font-weight: 700;">
+                🟢 ${rName} — Libre
+              </span>
+            `).join('')}
+          </div>
+        </div>
+      ` : `
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 1rem;">
+          ${activeHosps.map(hosp => {
+            const pObj = (state.patients || []).find(p => p.id === hosp.patientId) || {};
+            const pName = pObj.name || hosp.patientName || 'Paciente';
+            const ageText = calcPatientAgeDisplay(pObj.birthdate || pObj.birthDate);
+            const genderText = pObj.gender || pObj.sex || '';
+            const dpiText = pObj.dpi || 'N/D';
+            const daysIn = Math.max(1, Math.ceil((Date.now() - new Date(hosp.admissionDate).getTime()) / (1000 * 60 * 60 * 24)));
+            const admFormatted = hosp.admissionDate
+              ? new Date(hosp.admissionDate).toLocaleString('es-GT', { dateStyle: 'short', timeStyle: 'short' })
+              : 'N/D';
+
+            return `
+              <div class="occupied-bed-card" data-patient-id="${hosp.patientId}" style="
+                background: var(--bg-card);
+                border: 1px solid var(--border-color);
+                border-top: 4px solid #0284c7;
+                border-radius: var(--radius-sm);
+                padding: 1rem;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                cursor: pointer;
+                box-shadow: var(--shadow-sm);
+                transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+              ">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+                  <span style="background: linear-gradient(135deg, #1e3a8a, #0284c7); color: #ffffff; padding: 3px 9px; border-radius: 6px; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.2px;">
+                    🛌 ${hosp.roomName || 'Habitación'}
+                  </span>
+                  <span style="background: rgba(245, 158, 11, 0.16); color: #b45309; border: 1px solid rgba(245, 158, 11, 0.4); padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 800;">
+                    Día ${daysIn}
+                  </span>
+                </div>
+
+                <div>
+                  <div style="font-size: 0.98rem; font-weight: 800; color: var(--text-primary); line-height: 1.25;">
+                    ${pName}
+                  </div>
+                  <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 2px;">
+                    ${ageText}${genderText ? ` &bull; ${genderText}` : ''} &bull; DPI: ${dpiText}
+                  </div>
+                </div>
+
+                <div style="background: rgba(2, 132, 199, 0.06); border: 1px solid rgba(2, 132, 199, 0.18); border-radius: 6px; padding: 7px 9px; font-size: 0.78rem; line-height: 1.35;">
+                  <div style="color: var(--text-muted); font-size: 0.68rem; font-weight: 700; text-transform: uppercase;">🩺 Diagnóstico de Ingreso</div>
+                  <div style="color: var(--text-primary); font-weight: 700; margin-top: 2px;">${hosp.admissionReason || 'No especificado'}</div>
+                </div>
+
+                <div style="display: flex; flex-direction: column; gap: 3px; font-size: 0.76rem; color: var(--text-muted);">
+                  <div>👨‍⚕️ <strong>Médico:</strong> <span style="color: var(--text-primary);">${hosp.doctorName || 'No asignado'}</span></div>
+                  <div>📅 <strong>Ingreso:</strong> <span style="color: var(--text-primary);">${admFormatted}</span></div>
+                  <div>🥦 <strong>Dieta:</strong> <span style="color: var(--accent-primary); font-weight: 600;">${hosp.dietType || 'No especificada'}</span></div>
+                  ${hosp.responsibleFamilyName ? `
+                    <div>📞 <strong>Familiar:</strong> <span style="color: var(--text-primary);">${hosp.responsibleFamilyName}${hosp.responsibleFamilyPhone ? ` (${hosp.responsibleFamilyPhone})` : ''}</span></div>
+                  ` : ''}
+                </div>
+
+                <div style="margin-top: auto; padding-top: 8px; border-top: 1px dashed var(--border-color); display: flex; justify-content: flex-end;">
+                  <button type="button" class="btn btn-secondary btn-small btn-open-bed-patient" data-patient-id="${hosp.patientId}" style="font-size: 0.74rem; padding: 4px 10px; width: 100%; justify-content: center;">
+                    📂 Abrir Expediente Hospitalario
+                  </button>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        ${freeRooms.length > 0 ? `
+          <div style="margin-top: 1rem; padding-top: 0.75rem; border-top: 1px dashed var(--border-color); display: flex; flex-wrap: wrap; align-items: center; gap: 6px;">
+            <span style="font-size: 0.75rem; font-weight: 700; color: var(--text-muted);">Habitaciones libres:</span>
+            ${freeRooms.map(rName => `
+              <span style="background: rgba(16, 185, 129, 0.12); color: #047857; border: 1px solid rgba(16, 185, 129, 0.3); padding: 2px 8px; border-radius: 5px; font-size: 0.72rem; font-weight: 700;">
+                🟢 ${rName}
+              </span>
+            `).join('')}
+          </div>
+        ` : ''}
+      `}
+    </div>
+  `;
+}
+
+function bindOccupiedBedsSectionEvents(dashboardArea) {
+  if (!dashboardArea) return;
+  const btnNewAdm = dashboardArea.querySelector('#btn-dashboard-new-admission');
+  if (btnNewAdm) {
+    btnNewAdm.addEventListener('click', () => {
+      forceBedsOverview = false;
+      renderAdmissionForm();
+    });
+  }
+
+  dashboardArea.querySelectorAll('.occupied-bed-card').forEach(card => {
+    card.addEventListener('mouseenter', () => {
+      card.style.transform = 'translateY(-2px)';
+      card.style.boxShadow = 'var(--shadow-md)';
+      card.style.borderColor = '#0284c7';
+    });
+    card.addEventListener('mouseleave', () => {
+      card.style.transform = 'none';
+      card.style.boxShadow = 'var(--shadow-sm)';
+      card.style.borderColor = 'var(--border-color)';
+    });
+    card.addEventListener('click', () => {
+      const pId = card.getAttribute('data-patient-id');
+      if (pId) {
+        forceBedsOverview = false;
+        setActivePatientId(pId);
+        renderHospPatientList();
+        renderHospitalizationDashboard();
+      }
+    });
+  });
+}
 
 export function renderEncamamiento(container) {
   const state = getAppState();
@@ -104,11 +298,17 @@ export function renderEncamamiento(container) {
   }
 
   // 2. Renderizar Estructura del Módulo (Doble columna: lateral y panel principal)
+  const activeBedsCount = (state.encamamiento || []).filter(h => h && h.status === 'Activo').length;
   container.innerHTML = `
     <div class="module-header">
       <div class="module-title">
         <h1>🛌 Encamamiento y Hospitalización</h1>
         <p>Control de ingresos, evoluciones médicas, notas de enfermería y liquidación de pacientes hospitalizados.</p>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center;">
+        <button class="btn btn-secondary btn-small" id="btn-view-occupied-beds-board" style="font-size: 0.82rem; padding: 8px 14px; display: inline-flex; align-items: center; gap: 6px;">
+          🛏️ Panel de Camas Ocupadas (<strong id="header-occupied-beds-count">${activeBedsCount}</strong>)
+        </button>
       </div>
     </div>
 
@@ -141,7 +341,15 @@ export function renderEncamamiento(container) {
     </div>
   `;
 
-  // Bind Sidebar Events
+  // Bind Header & Sidebar Events
+  const btnBedsBoard = document.getElementById('btn-view-occupied-beds-board');
+  if (btnBedsBoard) {
+    btnBedsBoard.addEventListener('click', () => {
+      forceBedsOverview = true;
+      renderHospitalizationDashboard();
+    });
+  }
+
   const searchInput = document.getElementById('hosp-patient-search');
   const filterSelect = document.getElementById('hosp-sidebar-filter');
   
@@ -149,8 +357,36 @@ export function renderEncamamiento(container) {
   if (filterSelect) filterSelect.addEventListener('change', () => renderHospPatientList());
 
   document.getElementById('btn-trigger-new-admission').addEventListener('click', () => {
+    forceBedsOverview = false;
     renderAdmissionForm();
   });
+
+  // Escuchar cambios en tiempo real de encamamiento desde Firestore
+  if (typeof window !== 'undefined' && !window._encamamientoSyncListenerAttached) {
+    window._encamamientoSyncListenerAttached = true;
+    window.addEventListener('encamamiento-changed', () => {
+      const dash = document.getElementById('hosp-dashboard-area');
+      if (!dash) return;
+      const latestState = getAppState();
+      const countEl = document.getElementById('header-occupied-beds-count');
+      if (countEl) {
+        countEl.textContent = String((latestState.encamamiento || []).filter(h => h && h.status === 'Activo').length);
+      }
+      renderHospPatientList();
+      // Si el usuario está viendo el panel de camas (no llenando un formulario), refrescar en tiempo real
+      const activeForm = dash.querySelector('#hosp-admission-form, #hosp-discharge-form, #hosp-evolution-form, #hosp-nursing-form, #hosp-vitals-form');
+      if (!activeForm) {
+        renderHospitalizationDashboard();
+      }
+    });
+  }
+
+  // Si el paciente activo global no está hospitalizado, abrir directo en el tablero visual de camas ocupadas
+  const currentActiveId = getActivePatientId();
+  const isCurrentActiveHosp = currentActiveId && (state.encamamiento || []).some(h => h && h.patientId === currentActiveId && h.status === 'Activo');
+  if (!isCurrentActiveHosp) {
+    forceBedsOverview = true;
+  }
 
   renderHospPatientList();
   renderHospitalizationDashboard();
@@ -222,6 +458,7 @@ function renderHospPatientList() {
     `;
 
     li.addEventListener('click', () => {
+      forceBedsOverview = false;
       setActivePatientId(p.id);
       renderHospPatientList();
       renderHospitalizationDashboard();
@@ -237,19 +474,16 @@ function renderHospitalizationDashboard() {
   const dashboardArea = document.getElementById('hosp-dashboard-area');
   if (!dashboardArea) return;
 
-  const activeId = getActivePatientId();
-  const patient = state.patients.find(p => p.id === activeId);
+  const countEl = document.getElementById('header-occupied-beds-count');
+  const activeBedsCount = (state.encamamiento || []).filter(h => h && h.status === 'Activo').length;
+  if (countEl) countEl.textContent = String(activeBedsCount);
 
-  if (!patient) {
-    dashboardArea.innerHTML = `
-      <div class="glass-card" style="text-align: center; padding: 5rem 2rem;">
-        <span style="font-size: 3.5rem;">🛌</span>
-        <h2 style="margin-top: 1rem; font-family: var(--font-heading);">Consola de Encamamiento</h2>
-        <p style="color: var(--text-muted); margin-top: 0.5rem; max-width: 450px; margin-left: auto; margin-right: auto; line-height: 1.5;">
-          Selecciona un paciente de la barra lateral para ver su historial hospitalario o presiona "Registrar Ingreso Hospitalario".
-        </p>
-      </div>
-    `;
+  const activeId = getActivePatientId();
+  const patient = (state.patients || []).find(p => p.id === activeId);
+
+  if (forceBedsOverview || !patient) {
+    dashboardArea.innerHTML = buildOccupiedBedsSectionHtml(state);
+    bindOccupiedBedsSectionEvents(dashboardArea);
     return;
   }
 
@@ -257,29 +491,38 @@ function renderHospitalizationDashboard() {
   const activeHosp = (state.encamamiento || []).find(h => h.patientId === patient.id && h.status === 'Activo');
 
   if (!activeHosp) {
-    // Si no está hospitalizado, mostrar pantalla de ingreso
+    // Si el paciente seleccionado no está hospitalizado, mostrar tarjeta de ingreso + tablero de camas ocupadas
     dashboardArea.innerHTML = `
-      <div class="glass-card" style="text-align: center; padding: 4rem 2rem; border-top: 3px solid var(--accent-secondary);">
-        <span style="font-size: 3rem;">🏥</span>
-        <h2 style="margin-top: 1rem; font-family: var(--font-heading); color: var(--text-primary);">${patient.name}</h2>
-        <p style="color: var(--text-muted); margin-top: 0.5rem; max-width: 450px; margin-left: auto; margin-right: auto; line-height: 1.4; margin-bottom: 1.5rem;">
-          Este paciente no tiene un expediente de hospitalización activo en este momento.
-        </p>
-        <button class="btn btn-success" id="btn-start-admission-direct">
-          🛌 Iniciar Ingreso Hospitalario
-        </button>
+      <div style="display: flex; flex-direction: column; gap: 1.25rem;">
+        <div class="glass-card" style="padding: 1.5rem; border-top: 3px solid var(--accent-secondary); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
+          <div style="display: flex; align-items: center; gap: 12px;">
+            <span style="font-size: 2.2rem;">🏥</span>
+            <div>
+              <h2 style="margin: 0; font-family: var(--font-heading); color: var(--text-primary); font-size: 1.2rem;">${patient.name}</h2>
+              <p style="color: var(--text-muted); margin: 3px 0 0 0; font-size: 0.84rem;">
+                Este paciente no tiene una hospitalización activa en este momento.
+              </p>
+            </div>
+          </div>
+          <button class="btn btn-success" id="btn-start-admission-direct">
+            🛌 Iniciar Ingreso Hospitalario
+          </button>
+        </div>
+
+        ${buildOccupiedBedsSectionHtml(state)}
       </div>
     `;
 
     document.getElementById('btn-start-admission-direct').addEventListener('click', () => {
       renderAdmissionForm(patient.id);
     });
+    bindOccupiedBedsSectionEvents(dashboardArea);
     return;
   }
 
   // Si está hospitalizado, renderizar panel de seguimiento
   const dob = new Date(patient.birthdate);
-  const age = Math.abs(new Date(Date.now() - dob.getTime()).getUTCFullYear() - 1970);
+  const age = isNaN(dob.getTime()) ? 'N/D' : Math.abs(new Date(Date.now() - dob.getTime()).getUTCFullYear() - 1970);
   const daysIn = Math.max(1, Math.ceil((Date.now() - new Date(activeHosp.admissionDate).getTime()) / (1000 * 60 * 60 * 24)));
 
   dashboardArea.innerHTML = `
@@ -297,7 +540,8 @@ function renderHospitalizationDashboard() {
             <span><strong>🥦 Dieta:</strong> <strong style="color: var(--accent-primary);">${activeHosp.dietType || 'No especificada'}</strong></span>
           </div>
         </div>
-        <div style="display: flex; gap: 8px;">
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button class="btn btn-secondary btn-small" id="btn-back-to-occupied-beds" style="display: flex; align-items: center; gap: 6px;">← Camas Ocupadas (${activeBedsCount})</button>
           <button class="btn btn-secondary btn-small" id="btn-print-hosp-file" style="display: flex; align-items: center; gap: 6px;">🖨️ Reportes de Ingreso</button>
           <button class="btn btn-danger btn-small" id="btn-trigger-discharge" style="background: var(--accent-danger); border: none;">🏥 Alta Médica</button>
         </div>
@@ -317,6 +561,10 @@ function renderHospitalizationDashboard() {
   `;
 
   // Bind Header actions
+  document.getElementById('btn-back-to-occupied-beds').addEventListener('click', () => {
+    forceBedsOverview = true;
+    renderHospitalizationDashboard();
+  });
   document.getElementById('btn-print-hosp-file').addEventListener('click', () => showAdmissionReportsModal(activeHosp, patient, 'encamamiento'));
   document.getElementById('btn-trigger-discharge').addEventListener('click', () => renderDischargeForm(activeHosp, patient));
 
@@ -1218,8 +1466,10 @@ export function renderAdmissionForm(targetPatientId = null, prefilledData = null
     state.encamamiento = state.encamamiento || [];
     state.encamamiento.unshift(hospitalizationRecord);
 
+    forceBedsOverview = false;
     setActivePatientId(pId);
-    saveAppState(state);
+    saveCatalogDirectly('encamamiento', state.encamamiento);
+    saveAppState(state, { immediate: true });
 
     alert(`Ingreso hospitalario completado para el paciente ${patientObj.name} en ${roomName}`);
     renderEncamamiento(document.getElementById('module-container'));
@@ -1231,9 +1481,14 @@ function renderDischargeForm(activeHosp, patient) {
   const state = getAppState();
   const currentUser = state.currentUser;
 
-  // Validar que el usuario que da de alta sea el Médico Tratante asignado
-  if (currentUser.name !== activeHosp.doctorName && currentUser.id !== activeHosp.doctorId) {
-    alert(`❌ ACCESO DENEGADO:\nEl alta médica solo puede ser autorizada por el médico tratante asignado: ${activeHosp.doctorName}.`);
+  // Validar que el usuario que da de alta sea el Médico Tratante asignado o Administrador / Médico 1
+  const roleNorm = String(currentUser?.role || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const isAdminOrMed1 = roleNorm.includes('admin') || roleNorm.includes('medico 1') || roleNorm.includes('medico_1') || roleNorm.includes('medico1') || currentUser?.id === 'Admin' || currentUser?.id === 'u-med-1';
+  const normDoc = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\./g, '').replace(/\s+/g, ' ').trim();
+  const isAssignedDoctor = (currentUser?.id && activeHosp.doctorId && currentUser.id === activeHosp.doctorId) || (normDoc(currentUser?.name) && normDoc(currentUser?.name) === normDoc(activeHosp.doctorName));
+
+  if (!isAdminOrMed1 && !isAssignedDoctor) {
+    alert(`❌ ACCESO DENEGADO:\nEl alta médica solo puede ser autorizada por el médico tratante asignado (${activeHosp.doctorName}) o por Administración.`);
     return;
   }
 
@@ -1290,7 +1545,7 @@ function renderDischargeForm(activeHosp, patient) {
   });
 
   // Submit discharge
-  document.getElementById('hosp-discharge-form').addEventListener('submit', (e) => {
+  document.getElementById('hosp-discharge-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const epicrisisVal = document.getElementById('dis-epicrisis').value;
 
@@ -1338,12 +1593,17 @@ function renderDischargeForm(activeHosp, patient) {
     };
 
     const patientObj = state.patients.find(p => p.id === patient.id);
-    patientObj.billingHistory = patientObj.billingHistory || [];
-    patientObj.billingHistory.unshift(newBill);
+    if (patientObj) {
+      patientObj.billingHistory = patientObj.billingHistory || [];
+      patientObj.billingHistory.unshift(newBill);
+      patientObj.updatedAt = new Date().toISOString();
+    }
 
-    saveAppState(state);
+    await saveCatalogDirectly('encamamiento', state.encamamiento);
+    await saveAppState(state, { immediate: true });
 
-    alert(`Alta autorizada para ${patient.name}. La pre-factura por valor de Q${grandTotal.toFixed(2)} ha sido enviada al módulo de Facturación.`);
+    forceBedsOverview = true;
+    alert(`✅ Alta autorizada para ${patient.name}. La habitación ${activeHosp.roomName || ''} fue liberada y la pre-factura por Q${grandTotal.toFixed(2)} fue enviada a Facturación.`);
     renderEncamamiento(document.getElementById('module-container'));
   });
 }

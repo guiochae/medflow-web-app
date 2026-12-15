@@ -425,6 +425,7 @@ function dedupeCatalogArray(items) {
 
 const V2_AUTHORITATIVE_CATALOGS = new Set([
   'medications',
+  'encamamiento',
   'administracion_enfermeria_cambios',
   'administracion_enfermeria_roles'
 ]);
@@ -590,6 +591,10 @@ export async function saveCatalogDirectly(catalogName, items) {
     if (catalogName === 'medications' && typeof window !== 'undefined') {
       try {
         window.dispatchEvent(new CustomEvent('medications-changed', { detail: { medications: cleanItems } }));
+      } catch (e) {}
+    } else if (catalogName === 'encamamiento' && typeof window !== 'undefined') {
+      try {
+        window.dispatchEvent(new CustomEvent('encamamiento-changed', { detail: { encamamiento: cleanItems } }));
       } catch (e) {}
     }
 

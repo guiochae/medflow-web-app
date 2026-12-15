@@ -513,6 +513,9 @@ function notifySubscribers() {
       window.dispatchEvent(new CustomEvent('medications-changed', {
         detail: { medications: firestoreState.medications }
       }));
+      window.dispatchEvent(new CustomEvent('encamamiento-changed', {
+        detail: { encamamiento: firestoreState.encamamiento }
+      }));
     } catch (e) {}
 
     updateSubscribers.forEach(cb => {
@@ -664,6 +667,8 @@ export function initRealtimeFirestore(onFirstLoad) {
 
       let hasCatalogMedications = false;
       let hasCatalogMedicationsV2 = false;
+      let hasCatalogEncamamiento = false;
+      let hasCatalogEncamamientoV2 = false;
       let hasCatalogConsultationTypes = false;
       let hasCatalogCompras = false;
       let hasCatalogContabilidad = false;
@@ -866,8 +871,18 @@ export function initRealtimeFirestore(onFirstLoad) {
           sales.push(...(dData.items || []));
           return;
         }
-        if (dId === 'catalog_encamamiento') {
+        if (dId === 'catalog_encamamiento_v2') {
+          hasCatalogEncamamientoV2 = true;
+          hasCatalogEncamamiento = true;
+          encamamientosList.length = 0;
           encamamientosList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_encamamiento') {
+          hasCatalogEncamamiento = true;
+          if (!hasCatalogEncamamientoV2) {
+            encamamientosList.push(...(dData.items || []));
+          }
           return;
         }
         if (dId === 'catalog_emergencias') {
@@ -896,7 +911,13 @@ export function initRealtimeFirestore(onFirstLoad) {
           }
         }
         else if (type === 'roomRates') roomRatesList.push(cleanDoc);
-        else if (type === 'encamamiento') encamamientosList.push(cleanDoc);
+        else if (type === 'encamamiento') {
+          if (hasCatalogEncamamiento) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            encamamientosList.push(cleanDoc);
+          }
+        }
         else if (type === 'emergencias') emergenciasList.push(cleanDoc);
         else if (type === 'bajasInventario') bajasList.push(cleanDoc);
         else if (type === 'almacenKardexPEPS') kardexList.push(cleanDoc);
@@ -1320,6 +1341,8 @@ export function initRealtimeFirestore(onFirstLoad) {
 
           let hasCatalogMedicationsFb = false;
           let hasCatalogMedicationsV2Fb = false;
+          let hasCatalogEncamamientoFb = false;
+          let hasCatalogEncamamientoV2Fb = false;
           let hasCatalogEmployeesFb = false;
           let hasCatalogNominasFb = false;
           let hasCatalogAnticiposFb = false;
@@ -1514,8 +1537,18 @@ export function initRealtimeFirestore(onFirstLoad) {
               sales.push(...(dData.items || []));
               return;
             }
-            if (dId === 'catalog_encamamiento') {
+            if (dId === 'catalog_encamamiento_v2') {
+              hasCatalogEncamamientoV2Fb = true;
+              hasCatalogEncamamientoFb = true;
+              encamamientosList.length = 0;
               encamamientosList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_encamamiento') {
+              hasCatalogEncamamientoFb = true;
+              if (!hasCatalogEncamamientoV2Fb) {
+                encamamientosList.push(...(dData.items || []));
+              }
               return;
             }
             if (dId === 'catalog_emergencias') {
@@ -1532,7 +1565,9 @@ export function initRealtimeFirestore(onFirstLoad) {
             else if (type === 'imagingStudies') imgs.push(cleanDoc);
             else if (type === 'consultationTypes') types.push(cleanDoc);
             else if (type === 'roomRates') roomRatesList.push(cleanDoc);
-            else if (type === 'encamamiento') encamamientosList.push(cleanDoc);
+            else if (type === 'encamamiento') {
+              if (!hasCatalogEncamamientoFb) encamamientosList.push(cleanDoc);
+            }
             else if (type === 'emergencias') emergenciasList.push(cleanDoc);
             else if (type === 'bajasInventario') bajasList.push(cleanDoc);
             else if (type === 'almacenKardexPEPS') kardexList.push(cleanDoc);
