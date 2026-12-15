@@ -20,22 +20,22 @@ function showWhatsAppDispatchFeedback(res, contextLabel = 'Rol de Turnos') {
   if (!res || res.totalTargets === 0) return;
   if (res.bridgeMode === 'none' && res.pendingBridgeCount > 0) {
     showNursingToast(
-      `⚠️ ${contextLabel} guardado. ${res.pendingBridgeCount} notificación(es) quedaron pendientes por falta de puente WhatsApp conectado.`,
+      `⚠️ ${contextLabel} guardado. ${res.pendingBridgeCount} notificación(es) quedaron en cola y se enviarán en segundo plano apenas Recepción tenga activo su puente WhatsApp.`,
       'info',
-      6000
+      6500
     );
   } else if (res.bridgeMode === 'remote' && res.queuedRemoteCount > 0) {
     showNursingToast(
-      `📲 ${res.queuedRemoteCount} notificación(es) encolada(s) vía puente WhatsApp de ${res.bridgeOwner || 'estación conectada'}.`,
+      `📲 ${res.queuedRemoteCount} notificación(es) enviándose en segundo plano desde Recepcionista (${res.bridgeOwner || 'Recepción'}).`,
       'success',
-      4500
+      4800
     );
   } else if (res.sentCount > 0) {
     const missingNote = res.missingPhoneCount > 0 ? ` (${res.missingPhoneCount} sin teléfono válido)` : '';
     showNursingToast(
-      `📲 Enviando ${res.sentCount} resumen(es) personalizado(s) por WhatsApp (cola anti-bloqueo 2–5s)${missingNote}.`,
+      `📲 Enviando ${res.sentCount} resumen(es) en segundo plano desde Recepcionista (${res.bridgeOwner || 'Recepción'})${missingNote}.`,
       'success',
-      4500
+      4800
     );
   } else if (res.missingPhoneCount > 0) {
     showNursingToast(
@@ -1485,13 +1485,12 @@ function renderEnfermeriaRosterView(container, state) {
           indEl.style.background = 'rgba(34, 197, 94, 0.16)';
           indEl.style.color = '#4ade80';
           indEl.style.border = '1px solid rgba(34, 197, 94, 0.4)';
-          const modeLabel = bridgeInfo.mode === 'local' ? 'Esta estación' : bridgeInfo.ownerName;
-          indEl.textContent = `🟢 Puente WhatsApp Activo (${modeLabel})`;
+          indEl.textContent = `🟢 Puente Recepcionista Activo (${bridgeInfo.ownerName || 'Recepción'} · envío en segundo plano)`;
         } else {
           indEl.style.background = 'rgba(245, 158, 11, 0.14)';
           indEl.style.color = '#fbbf24';
           indEl.style.border = '1px solid rgba(245, 158, 11, 0.4)';
-          indEl.textContent = '🟡 Sin puente WhatsApp conectado (modo cola pendiente)';
+          indEl.textContent = '🟡 Sin usuario Recepcionista con WhatsApp activo (envío en cola automática)';
         }
       }
       const retryCount = (queueInfo.queue || []).filter(j => j && (j.status === 'puente_inactivo' || j.status === 'error')).length;
@@ -4273,10 +4272,10 @@ async function openNursingWhatsAppAuditModal(monthKey, rosterObj, rosterStaff, s
 
         <div style="background: rgba(15,23,42,0.45); border: 1px solid var(--border-color); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 0.8rem;">
           <div>
-            <strong>Puente Emisor Detectado:</strong>
+            <strong>Puente Emisor (Recepcionista):</strong>
             ${bridgeInfo.available
-              ? `<span style="color: #4ade80; font-weight: 700;">🟢 Conectado (${bridgeInfo.mode === 'local' ? 'Esta computadora' : bridgeInfo.ownerName}${bridgeInfo.connectedNumber ? ` · +${bridgeInfo.connectedNumber}` : ''})</span>`
-              : `<span style="color: #fbbf24; font-weight: 700;">🟡 Sin puente conectado (los mensajes permanecen en cola pendiente)</span>`}
+              ? `<span style="color: #4ade80; font-weight: 700;">🟢 Recepcionista Activo: ${bridgeInfo.ownerName}${bridgeInfo.connectedNumber ? ` · +${bridgeInfo.connectedNumber}` : ''} (envío en segundo plano)</span>`
+              : `<span style="color: #fbbf24; font-weight: 700;">🟡 Ningún usuario Recepcionista tiene el puente WhatsApp conectado (envío automático al reconectar)</span>`}
           </div>
           <span style="font-size: 0.74rem; color: var(--text-muted);">Palabras clave automáticas: <strong>OK, Confirmado, Enterado, Recibido, De acuerdo, 👍</strong></span>
         </div>

@@ -905,7 +905,7 @@ export function initWhatsAppReceptionistBridge(currentUser) {
   // 5. Iniciar comprobación y auto-arranque silencioso si está offline
   ensureWhatsAppBridgeRunning().then(status => {
     updateWhatsAppPillUI(status);
-    syncLocalWhatsAppBridgePresence(status).catch(() => {});
+    syncLocalWhatsAppBridgePresence(status, currentUser).catch(() => {});
     if (status.qr && !status.isReady) {
       showWhatsAppQrModal(status.qr);
     }
@@ -916,7 +916,7 @@ export function initWhatsAppReceptionistBridge(currentUser) {
   statusPollingInterval = setInterval(async () => {
     const status = await checkWhatsAppBridgeStatus();
     updateWhatsAppPillUI(status);
-    syncLocalWhatsAppBridgePresence(status).catch(() => {});
+    syncLocalWhatsAppBridgePresence(status, currentUser).catch(() => {});
   }, 15000);
 
   // 7. Sincronizar citas previamente notificadas para evitar cualquier envío duplicado

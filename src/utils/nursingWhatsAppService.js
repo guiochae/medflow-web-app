@@ -9,8 +9,28 @@ import { checkWhatsAppBridgeStatus, sendWhatsAppMessageToPatient } from './whats
 const BRIDGE_SESSIONS_DOC_ID = 'whatsapp_bridge_sessions';
 const NURSING_QUEUE_DOC_ID = 'whatsapp_nursing_queue';
 const BRIDGE_HEARTBEAT_TTL_MS = 120000; // 2 minutos de vigencia para considerar un puente online
-const HEARTBEAT_MIN_WRITE_INTERVAL_MS = 45000; // Escribir heartbeat a lo sumo cada 45s para cuidar cuota
+const HEARTBEAT_MIN_WRITE_INTERVAL_MS = 35000; // Escribir heartbeat cada ~35s para mantener presencia fresca del Recepcionista
 const MAX_AUDIT_LOGS = 250;
+
+export function isReceptionistRole(role) {
+  const r = String(role || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim();
+  return r.includes('recepcionista') || r.includes('recepcion') || r.startsWith('recep');
+}
+
+function getEffectiveCurrentUser(explicitUser = null) {
+  if (explicitUser && explicitUser.id) return explicitUser;
+  const st = getAppState();
+  if (st && st.currentUser && st.currentUser.id) return st.currentUser;
+  try {
+    const raw = sessionStorage.getItem('medflow_logged_user') || sessionStorage.getItem('medflow_user');
+    if (raw) return JSON.parse(raw);
+  } catch (_) {}
+  return null;
+}
 
 // Catálogo espejo de horarios (evita dependencias circulares con enfermeriaDepartment.js)
 const ROSTER_SHIFT_CATALOG = {
@@ -203,19 +223,27 @@ function dispatchQueueUpdatedEvent(payload) {
 // ============================================================================
 
 /**
- * Registra periódicamente en Firestore si el usuario actual tiene el puente de WhatsApp
- * conectado y listo, y activa el listener entrante y la cola remota cuando está conectado.
+ * Registra periódicamente en Firestore el estado del puente de WhatsApp del usuario activo.
+ * Cuando el usuario activo tiene rol RECEPCIONISTA y su puente está conectado/listo:
+ *  - Publica su presencia como emisor oficial de Recepción en Firestore.
+ *  - Activa el listener de respuestas entrantes ("OK" / "Confirmado") en segundo plano.
+ *  - Activa el consumidor en segundo plano de la cola de envíos de Enfermería (despachando
+ *    automáticamente tanto envíos nuevos 'en_cola' como pendientes 'puente_inactivo').
  */
-export async function syncLocalWhatsAppBridgePresence(bridgeStatus) {
+export async function syncLocalWhatsAppBridgePresence(bridgeStatus, explicitUser = null) {
   try {
-    const state = getAppState();
-    const user = state && state.currentUser;
+    const user = getEffectiveCurrentUser(explicitUser);
     const isOnlineReady = Boolean(bridgeStatus && bridgeStatus.online && bridgeStatus.isReady);
+    const isRecep = Boolean(user && isReceptionistRole(user.role));
 
-    if (isOnlineReady) {
+    if (isOnlineReady && isRecep) {
       startInboundConfirmationPolling();
-      startRemoteOutboxListener();
-    } else {
+      startRemoteOutboxListener(user);
+      // Al conectar el puente del Recepcionista, drenar automáticamente cualquier mensaje en cola en segundo plano
+      if (!isProcessingDispatchQueue) {
+        runLocalDispatchQueue(null, user).catch(() => {});
+      }
+    } else if (!isOnlineReady) {
       stopInboundConfirmationPolling();
     }
 
@@ -233,8 +261,9 @@ export async function syncLocalWhatsAppBridgePresence(bridgeStatus) {
     const docRef = doc(db, 'multimedica', BRIDGE_SESSIONS_DOC_ID);
     const sessionEntry = {
       userId: String(user.id),
-      userName: user.name || 'Usuario',
-      role: user.role || 'Personal',
+      userName: user.name || 'Recepcionista',
+      role: user.role || 'Recepcionista',
+      isReceptionist: isRecep,
       bridgeUrl: (bridgeStatus && bridgeStatus.url) || 'http://127.0.0.1:3001',
       connectedNumber: (bridgeStatus && bridgeStatus.connectedNumber) || null,
       status: isOnlineReady ? 'online' : 'offline',
@@ -256,59 +285,74 @@ export async function syncLocalWhatsAppBridgePresence(bridgeStatus) {
 }
 
 /**
- * Busca el puente de WhatsApp activo disponible para despachar mensajes:
- * 1) Primero valida el puente local en esta PC.
- * 2) Si no está activo localmente, consulta en Firestore qué usuario tiene un puente conectado/online.
- * @returns {Promise<{available: boolean, mode: 'local'|'remote'|'none', ownerUserId?: string, ownerName?: string, bridgeUrl?: string, connectedNumber?: string|null}>}
+ * Busca EXCLUSIVAMENTE el puente de WhatsApp activo en un usuario con rol RECEPCIONISTA:
+ * 1) Si el usuario actual en esta sesión es Recepcionista y su puente local está listo -> modo 'local'.
+ * 2) En caso contrario, consulta Firestore (whatsapp_bridge_sessions) buscando al usuario
+ *    Recepcionista activo y conectado -> modo 'remote' (el envío se ejecutará en segundo plano
+ *    desde la sesión activa de ese Recepcionista).
+ * 3) Si ningún Recepcionista tiene el puente conectado -> available: false (los mensajes quedan
+ *    en cola automática y se enviarán en segundo plano apenas Recepción conecte WhatsApp).
  */
 export async function findActiveWhatsAppBridge() {
-  const state = getAppState();
-  const currentUser = state && state.currentUser;
+  const currentUser = getEffectiveCurrentUser();
+  const currentIsReceptionist = Boolean(currentUser && isReceptionistRole(currentUser.role));
 
-  // 1. Verificar puente local
-  try {
-    const localStatus = await checkWhatsAppBridgeStatus();
-    if (localStatus && localStatus.online && localStatus.isReady) {
-      syncLocalWhatsAppBridgePresence(localStatus).catch(() => {});
-      return {
-        available: true,
-        mode: 'local',
-        ownerUserId: currentUser ? String(currentUser.id) : 'local',
-        ownerName: currentUser ? currentUser.name : 'Esta estación',
-        bridgeUrl: localStatus.url || 'http://127.0.0.1:3001',
-        connectedNumber: localStatus.connectedNumber || null
-      };
-    }
-  } catch (_) {}
+  // 1. Si el usuario actual es Recepcionista, verificar su puente local primero
+  if (currentIsReceptionist) {
+    try {
+      const localStatus = await checkWhatsAppBridgeStatus();
+      if (localStatus && localStatus.online && localStatus.isReady) {
+        syncLocalWhatsAppBridgePresence(localStatus, currentUser).catch(() => {});
+        return {
+          available: true,
+          mode: 'local',
+          isReceptionist: true,
+          ownerUserId: String(currentUser.id),
+          ownerName: currentUser.name || 'Recepcionista',
+          ownerRole: currentUser.role || 'Recepcionista',
+          bridgeUrl: localStatus.url || 'http://127.0.0.1:3001',
+          connectedNumber: localStatus.connectedNumber || null
+        };
+      }
+    } catch (_) {}
+  }
 
-  // 2. Consultar en Firestore la tabla de sesiones activas de puente WhatsApp
+  // 2. Consultar en Firestore al usuario activo de Recepcionista con puente WhatsApp conectado
   try {
     const snap = await getDoc(doc(db, 'multimedica', BRIDGE_SESSIONS_DOC_ID));
     if (snap.exists()) {
       const data = snap.data() || {};
       const sessionsObj = data.sessions || {};
       const nowTs = Date.now();
-      const activeSessions = Object.values(sessionsObj)
-        .filter(s => s && s.isReady === true && s.status === 'online' && (nowTs - (s.lastHeartbeat || 0)) <= BRIDGE_HEARTBEAT_TTL_MS)
+      const activeReceptionists = Object.values(sessionsObj)
+        .filter(s =>
+          s &&
+          (s.isReceptionist === true || isReceptionistRole(s.role)) &&
+          s.isReady === true &&
+          s.status === 'online' &&
+          (nowTs - (s.lastHeartbeat || 0)) <= BRIDGE_HEARTBEAT_TTL_MS
+        )
         .sort((a, b) => (b.lastHeartbeat || 0) - (a.lastHeartbeat || 0));
 
-      if (activeSessions.length > 0) {
-        const best = activeSessions[0];
+      if (activeReceptionists.length > 0) {
+        const best = activeReceptionists[0];
         return {
           available: true,
           mode: 'remote',
+          isReceptionist: true,
           ownerUserId: String(best.userId),
-          ownerName: `${best.userName} (${best.role || 'Estación'})`,
+          ownerName: best.userName || 'Recepcionista',
+          ownerRole: best.role || 'Recepcionista',
           bridgeUrl: best.bridgeUrl || 'http://127.0.0.1:3001',
           connectedNumber: best.connectedNumber || null
         };
       }
     }
   } catch (err) {
-    console.warn('[WhatsApp Bridge] Error consultando sesiones activas en Firestore:', err.message);
+    console.warn('[WhatsApp Bridge] Error consultando sesiones de Recepcionista en Firestore:', err.message);
   }
 
-  return { available: false, mode: 'none' };
+  return { available: false, mode: 'none', isReceptionist: false };
 }
 
 // ============================================================================
@@ -658,8 +702,9 @@ export async function dispatchNursingRosterNotifications({
         eventType: entry.eventType || 'MODIFICACION',
         message: messageText,
         status: initialDeliveryStatus,
-        targetBridgeUserId: activeBridge.mode === 'remote' ? activeBridge.ownerUserId : null,
-        bridgeOwner: activeBridge.ownerName || null,
+        targetRole: 'Recepcionista',
+        targetBridgeUserId: activeBridge.available ? activeBridge.ownerUserId : null,
+        bridgeOwner: activeBridge.ownerName || 'Recepcionista',
         triggeredBy: senderLabel,
         createdAt: nowIso,
         attempts: 0,
@@ -681,7 +726,7 @@ export async function dispatchNursingRosterNotifications({
           phone: phoneInfo.e164,
           eventType: jobItem.eventType,
           status: 'en_cola',
-          detail: `Encolado para envío vía puente activo de ${activeBridge.ownerName}.`,
+          detail: `Enviando en segundo plano desde el usuario Recepcionista activo: ${activeBridge.ownerName}.`,
           triggeredBy: senderLabel,
           createdAt: nowIso
         });
@@ -697,7 +742,7 @@ export async function dispatchNursingRosterNotifications({
           phone: phoneInfo.e164,
           eventType: jobItem.eventType,
           status: 'puente_inactivo',
-          detail: 'Turnos guardados. Notificación pendiente por falta de puente WhatsApp conectado.',
+          detail: 'Turnos guardados. En espera del puente WhatsApp activo de un usuario Recepcionista.',
           triggeredBy: senderLabel,
           createdAt: nowIso
         });
@@ -728,11 +773,18 @@ export async function dispatchNursingRosterNotifications({
 }
 
 /**
- * Ejecuta secuencialmente el envío de los trabajos pendientes desde la PC que posee
- * el puente de WhatsApp activo, aplicando retardo aleatorio de 2 a 5 segundos entre mensajes.
+ * Ejecuta silenciosamente en segundo plano el envío de los trabajos pendientes
+ * EXCLUSIVAMENTE desde la sesión activa de un usuario con rol RECEPCIONISTA cuyo puente
+ * de WhatsApp está conectado, aplicando retardo aleatorio anti-bloqueo de 2 a 5 segundos.
  */
-async function runLocalDispatchQueue(specificJobIds = null) {
+async function runLocalDispatchQueue(specificJobIds = null, explicitUser = null) {
   if (isProcessingDispatchQueue) return;
+
+  const currentUser = getEffectiveCurrentUser(explicitUser);
+  if (!currentUser || !isReceptionistRole(currentUser.role)) {
+    return; // Solo un usuario Recepcionista activo puede despachar la cola en segundo plano
+  }
+
   isProcessingDispatchQueue = true;
 
   try {
@@ -741,14 +793,33 @@ async function runLocalDispatchQueue(specificJobIds = null) {
       return;
     }
 
+    const myUserId = String(currentUser.id);
+    const myName = currentUser.name || 'Recepcionista';
+
     const { queue, auditLog } = await readQueueDoc();
     const targetJobs = queue.filter(job => {
       if (!job) return false;
       if (specificJobIds && !specificJobIds.includes(job.id)) return false;
-      return job.status === 'en_cola';
+      // Procesar trabajos en cola asignados a este Recepcionista (o sin asignar) y trabajos retenidos por puente_inactivo
+      const isEligibleStatus = job.status === 'en_cola' || job.status === 'puente_inactivo';
+      if (!isEligibleStatus) return false;
+      if (job.status === 'en_cola' && job.targetBridgeUserId && String(job.targetBridgeUserId) !== myUserId) {
+        return false;
+      }
+      return true;
     });
 
     if (targetJobs.length === 0) return;
+
+    // Reservar atómicamente los trabajos antes de iniciar el envío para evitar duplicados si hay 2 recepcionistas
+    const claimTs = Date.now();
+    targetJobs.forEach(job => {
+      job.status = 'enviando';
+      job.claimedBy = myUserId;
+      job.bridgeOwner = myName;
+      job.processingAt = claimTs;
+    });
+    await writeQueueDoc(queue, auditLog).catch(() => {});
 
     const liveState = getAppState();
     const roles = liveState.administracion_enfermeria_roles || [];
@@ -770,7 +841,7 @@ async function runLocalDispatchQueue(specificJobIds = null) {
       let errMessage = null;
       try {
         ok = await sendWhatsAppMessageToPatient(job.phone, job.message);
-        if (!ok) errMessage = 'El puente de WhatsApp no confirmó la entrega.';
+        if (!ok) errMessage = 'El puente de WhatsApp de Recepción no confirmó la entrega.';
       } catch (sendErr) {
         ok = false;
         errMessage = sendErr.message || String(sendErr);
@@ -778,6 +849,7 @@ async function runLocalDispatchQueue(specificJobIds = null) {
 
       job.status = ok ? 'enviado' : 'error';
       job.sentAt = ok ? attemptTime : null;
+      job.sentByBridgeUser = ok ? myName : null;
       job.lastError = ok ? null : errMessage;
 
       // Actualizar estado de entrega en roster.confirmations
@@ -793,6 +865,7 @@ async function runLocalDispatchQueue(specificJobIds = null) {
           status: prevConf.status === 'confirmado' ? 'confirmado' : 'pendiente',
           deliveryStatus: job.status,
           notifiedAt: ok ? attemptTime : (prevConf.notifiedAt || attemptTime),
+          sentVia: myName,
           lastMessageId: job.id
         };
         rolesMutated = true;
@@ -808,14 +881,14 @@ async function runLocalDispatchQueue(specificJobIds = null) {
         eventType: job.eventType,
         status: job.status,
         detail: ok
-          ? `Resumen personalizado enviado por WhatsApp (${job.phone}).`
-          : `Error al enviar: ${errMessage || 'Fallo de conexión'}`,
+          ? `Enviado en segundo plano desde Recepción (${myName}) hacia ${job.phone}.`
+          : `Error al enviar desde Recepción (${myName}): ${errMessage || 'Fallo de conexión'}`,
         triggeredBy: job.triggeredBy || 'Sistema',
         createdAt: attemptTime
       });
 
       // Persistir progreso tras cada mensaje para visibilidad inmediata en la interfaz
-      const remainingQueue = queue.filter(q => q.status === 'en_cola' || q.status === 'puente_inactivo' || q.status === 'error');
+      const remainingQueue = queue.filter(q => q.status === 'en_cola' || q.status === 'enviando' || q.status === 'puente_inactivo' || q.status === 'error');
       await writeQueueDoc(remainingQueue, auditLog).catch(() => {});
       if (rolesMutated) {
         await saveCatalogsAtomic({ administracion_enfermeria_roles: roles }).catch(() => {});
@@ -828,7 +901,8 @@ async function runLocalDispatchQueue(specificJobIds = null) {
 }
 
 /**
- * Reintenta despachar todos los mensajes que quedaron con estado 'puente_inactivo' o 'error'.
+ * Reintenta despachar todos los mensajes que quedaron con estado 'puente_inactivo' o 'error'
+ * utilizando el puente activo del usuario Recepcionista.
  */
 export async function retryPendingNursingNotifications() {
   const activeBridge = await findActiveWhatsAppBridge();
@@ -836,7 +910,7 @@ export async function retryPendingNursingNotifications() {
     return {
       ok: false,
       reason: 'puente_inactivo',
-      message: 'No hay ningún puente de WhatsApp activo en este momento. Vincula WhatsApp primero.'
+      message: 'No hay ningún usuario de Recepcionista con el puente de WhatsApp activo en este momento. En cuanto Recepción conecte WhatsApp, se enviarán automáticamente.'
     };
   }
 
@@ -849,8 +923,9 @@ export async function retryPendingNursingNotifications() {
 
   retryable.forEach(j => {
     j.status = 'en_cola';
-    j.targetBridgeUserId = activeBridge.mode === 'remote' ? activeBridge.ownerUserId : null;
-    j.bridgeOwner = activeBridge.ownerName || null;
+    j.targetRole = 'Recepcionista';
+    j.targetBridgeUserId = activeBridge.ownerUserId;
+    j.bridgeOwner = activeBridge.ownerName || 'Recepcionista';
   });
 
   await writeQueueDoc(queue, auditLog);
@@ -864,26 +939,27 @@ export async function retryPendingNursingNotifications() {
     count: retryable.length,
     mode: activeBridge.mode,
     bridgeOwner: activeBridge.ownerName,
-    message: activeBridge.mode === 'local'
-      ? `Reenviando ${retryable.length} notificación(es) pendiente(s) con cola anti-bloqueo (2–5s)...`
-      : `${retryable.length} notificación(es) encolada(s) para envío a través del puente activo de ${activeBridge.ownerName}.`
+    message: `Reenviando ${retryable.length} notificación(es) en segundo plano desde el usuario Recepcionista (${activeBridge.ownerName}) con retardo anti-bloqueo (2–5s)...`
   };
 }
 
 /**
- * Suscripción en tiempo real a la cola remota: solo se activa en estaciones cuyo
- * puente local de WhatsApp está conectado y listo.
+ * Suscripción en tiempo real a la cola de envíos: solo se activa en la sesión de un usuario
+ * RECEPCIONISTA cuyo puente local de WhatsApp está conectado, para despachar mensajes en segundo plano.
  */
-function startRemoteOutboxListener() {
+function startRemoteOutboxListener(explicitUser = null) {
   if (remoteQueueUnsubscribe) return;
+  const user = getEffectiveCurrentUser(explicitUser);
+  if (!user || !isReceptionistRole(user.role)) return;
+
   try {
     remoteQueueUnsubscribe = onSnapshot(doc(db, 'multimedica', NURSING_QUEUE_DOC_ID), (snap) => {
       if (!snap.exists()) return;
       const data = snap.data() || {};
       const queue = Array.isArray(data.queue) ? data.queue : [];
-      const hasQueuedJobs = queue.some(j => j && j.status === 'en_cola');
-      if (hasQueuedJobs && !isProcessingDispatchQueue) {
-        runLocalDispatchQueue().catch(() => {});
+      const hasWork = queue.some(j => j && (j.status === 'en_cola' || j.status === 'puente_inactivo'));
+      if (hasWork && !isProcessingDispatchQueue) {
+        runLocalDispatchQueue(null, user).catch(() => {});
       }
       dispatchQueueUpdatedEvent({ queue, auditLog: data.auditLog || [] });
     }, (err) => {
