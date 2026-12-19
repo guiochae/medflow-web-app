@@ -8,38 +8,71 @@ import { getMedicationSalesPresentations, formatHierarchicalStock, getMedication
 import logoUrl from '../assets/logo.jpg';
 import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
 
+function normalizeMedText(str) {
+  return String(str || '')
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
 function searchMedications(query) {
   if (!query || query.trim().length < 2) return [];
-  const cleanQuery = query.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const cleanQuery = normalizeMedText(query);
   const terms = cleanQuery.split(/\s+/).filter(t => t.length > 0);
+  if (terms.length === 0) return [];
 
   const state = getAppState();
   const dbMeds = state.medications || [];
 
-  const allMedsMap = new Map();
-
-  medicationsDatabase.forEach(m => {
-    if (m && m.name) {
-      allMedsMap.set(m.name.toLowerCase(), { ...m, inCatalog: false, stock: 0 });
-    }
-  });
+  // Conservar TODOS los registros/lotes reales del catálogo de la clínica (sin sobrescribir lotes con el mismo nombre)
+  const catalogItems = [];
+  const catalogNormNames = new Set();
 
   dbMeds.forEach(m => {
     if (m && m.name) {
-      allMedsMap.set(m.name.toLowerCase(), { ...m, inCatalog: true });
+      const normKey = normalizeMedText(m.name);
+      catalogNormNames.add(normKey);
+      catalogItems.push({ ...m, inCatalog: true });
     }
   });
 
-  const allMeds = Array.from(allMedsMap.values());
+  // Agregar medicamentos del vademécum externo únicamente si no existen en el catálogo de la clínica
+  const externalItems = [];
+  const seenExternal = new Set();
+  medicationsDatabase.forEach(m => {
+    if (m && m.name) {
+      const normKey = normalizeMedText(m.name);
+      if (!catalogNormNames.has(normKey) && !seenExternal.has(normKey)) {
+        seenExternal.add(normKey);
+        externalItems.push({ ...m, inCatalog: false, stock: 0 });
+      }
+    }
+  });
 
-  return allMeds.filter(m => {
-    const nameStr = (m.name || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    const genericStr = (m.generic || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    const catStr = (m.category || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const allMeds = [...catalogItems, ...externalItems];
 
-    const fullSearchStr = `${nameStr} ${genericStr} ${catStr}`;
+  const matched = allMeds.filter(m => {
+    const fullSearchStr = normalizeMedText(`${m.name || ''} ${m.generic || ''} ${m.category || ''} ${m.lote || ''}`);
     return terms.every(term => fullSearchStr.includes(term));
   });
+
+  // Prioridad de visualización: 1) En Bodega con stock > 0, 2) En Catálogo agotados, 3) Vademécum externo
+  matched.sort((a, b) => {
+    const aTier = a.inCatalog ? ((parseInt(a.stock) || 0) > 0 ? 0 : 1) : 2;
+    const bTier = b.inCatalog ? ((parseInt(b.stock) || 0) > 0 ? 0 : 1) : 2;
+    if (aTier !== bTier) return aTier - bTier;
+
+    const aName = normalizeMedText(a.name);
+    const bName = normalizeMedText(b.name);
+    const aStarts = aName.startsWith(cleanQuery);
+    const bStarts = bName.startsWith(cleanQuery);
+    if (aStarts !== bStarts) return aStarts ? -1 : 1;
+
+    return aName.localeCompare(bName, 'es');
+  });
+
+  return matched;
 }
 
 function renderInventoryAlerts(query = '') {
@@ -51,10 +84,11 @@ function renderInventoryAlerts(query = '') {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
 
-  const queryLower = query.toLowerCase().trim();
+  const queryNorm = normalizeMedText(query);
   const filteredMeds = medications.filter(m => {
-    if (!m.name) return false;
-    return m.name.toLowerCase().includes(queryLower);
+    if (!m || !m.name) return false;
+    if (!queryNorm) return true;
+    return normalizeMedText(`${m.name} ${m.generic || ''}`).includes(queryNorm);
   });
 
   const alerts = [];
@@ -299,6 +333,16 @@ function getPatientVitalsHeaderHtml(patient) {
 
 export function renderRecetario(container) {
   const state = getAppState();
+
+  // Escuchar cambios en tiempo real del catálogo de medicamentos para reflejar nuevos ingresos y stock al instante
+  if (typeof window !== 'undefined' && !window._recetarioMedicationsSyncAttached) {
+    window._recetarioMedicationsSyncAttached = true;
+    window.addEventListener('medications-changed', () => {
+      if (!document.getElementById('recipe-builder-area')) return;
+      const medInput = document.getElementById('m-name');
+      renderInventoryAlerts(medInput ? medInput.value : '');
+    });
+  }
   const activePatientId = getActivePatientId();
   const patient = state.patients.find(p => p.id === activePatientId);
   const doctors = state.users.filter(u => {
@@ -1064,7 +1108,7 @@ function renderRecipeBuilder(patient, doctors) {
       return;
     }
 
-    matches.slice(0, 10).forEach(match => {
+    matches.slice(0, 25).forEach(match => {
       const item = document.createElement('div');
       item.style.cssText = `
         padding: 10px 14px;
@@ -1076,6 +1120,7 @@ function renderRecipeBuilder(patient, doctors) {
 
       const genericLabel = match.generic ? match.generic : (match.name || 'Genérico');
       const catLabel = match.category ? `<span style="font-size: 0.75rem; color: var(--text-muted); font-style: italic;"> • ${match.category}</span>` : '';
+      const loteTag = match.inCatalog && match.lote ? `<span style="font-size: 0.72rem; color: #94a3b8; margin-left: 4px;">(Lote: ${match.lote})</span>` : '';
 
       const isCatalog = !!match.inCatalog;
       const currentStock = isCatalog && match.stock !== undefined ? parseInt(match.stock) : 0;
@@ -1093,7 +1138,7 @@ function renderRecipeBuilder(patient, doctors) {
 
       item.innerHTML = `
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; flex-wrap: wrap; gap: 4px;">
-          <strong style="color: var(--accent-primary); font-size: 0.92rem;">${match.name}</strong>
+          <strong style="color: var(--accent-primary); font-size: 0.92rem;">${match.name}${loteTag}</strong>
           ${stockBadgeHtml}
         </div>
         <div style="font-size: 0.8rem; color: var(--text-muted); display: flex; align-items: center; justify-content: space-between; gap: 4px;">

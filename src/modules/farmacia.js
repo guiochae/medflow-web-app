@@ -134,13 +134,22 @@ export function getMedicationAuthorizationLevel(med) {
 export function ensureKardexPEPS(state) {
   state.almacenKardexPEPS = state.almacenKardexPEPS || [];
   const meds = state.medications || [];
+  const activeMedIds = new Set(meds.filter(Boolean).map(m => m.id));
+
+  // Desactivar lotes huérfanos cuyo medicamento ya fue eliminado del catálogo
+  state.almacenKardexPEPS.forEach(b => {
+    if (b && b.medicationId && !activeMedIds.has(b.medicationId)) {
+      b.activo = false;
+    }
+  });
 
   meds.forEach(m => {
+    if (!m || !m.id) return;
     const enriched = enrichMedication(m);
-    const existingBatches = state.almacenKardexPEPS.filter(b => b.medicationId === m.id && b.activo !== false);
-    
+    const existingBatches = state.almacenKardexPEPS.filter(b => b && b.medicationId === m.id && b.activo !== false);
+    const catalogStock = m.stock !== undefined ? Math.max(0, parseInt(m.stock) || 0) : 120;
+
     if (existingBatches.length === 0) {
-      const stockUnits = m.stock !== undefined ? parseInt(m.stock) : 120;
       const initialEntryDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
       const defaultExp = m.vencimiento || new Date(Date.now() + 540 * 24 * 60 * 60 * 1000).toISOString().substring(0, 10);
       
@@ -161,8 +170,8 @@ export function ensureKardexPEPS(state) {
         vigenciaMeses: 24,
         precioCosto: parseFloat(((enriched.price || 50) * 0.65).toFixed(2)),
         precioVenta: parseFloat((enriched.price || 50).toFixed(2)),
-        stockInicial: stockUnits,
-        stockActual: stockUnits,
+        stockInicial: catalogStock,
+        stockActual: catalogStock,
         temperaturaRecepcion: enriched.esTermolabil ? 4.5 : 21.0,
         inspeccionOrganoleptica: 'Conforme',
         nivelAutorizacion: enriched.authLevel,
@@ -171,6 +180,21 @@ export function ensureKardexPEPS(state) {
         activo: true
       };
       state.almacenKardexPEPS.push(batch);
+    } else {
+      // Mantener sincronizados los datos del catálogo (nombre, genérico, presentación, lote, vencimiento y stock en lote único)
+      existingBatches.forEach(b => {
+        b.medicationName = m.name || b.medicationName;
+        b.generic = m.generic || b.generic || '';
+        b.presentation = m.presentation || b.presentation || 'Caja';
+        b.unidad_dispensable = enriched.unidad_dispensable || b.unidad_dispensable;
+        b.unidades_por_presentacion = enriched.unidades_por_presentacion || b.unidades_por_presentacion;
+        b.precioVenta = parseFloat((enriched.price || b.precioVenta || 0).toFixed(2));
+        if (m.lote && b.id === `PEPS-${m.id}-LOT01`) b.lote = m.lote;
+        if (m.vencimiento && b.id === `PEPS-${m.id}-LOT01`) b.fechaVencimiento = m.vencimiento;
+      });
+      if (existingBatches.length === 1 && existingBatches[0].id === `PEPS-${m.id}-LOT01` && m.stock !== undefined) {
+        existingBatches[0].stockActual = catalogStock;
+      }
     }
   });
 
@@ -282,6 +306,18 @@ let selectedMedicineForSale = null;
 export function renderFarmacia(container) {
   const state = getAppState();
   ensureKardexPEPS(state);
+
+  // Sincronización en tiempo real de Farmacia cuando se agregan/editan medicamentos en Catálogo o desde otra estación
+  if (typeof window !== 'undefined' && !window._farmaciaMedicationsSyncAttached) {
+    window._farmaciaMedicationsSyncAttached = true;
+    window.addEventListener('medications-changed', () => {
+      if (!document.getElementById('pane-dispense-recipes')) return;
+      const latest = getAppState();
+      ensureKardexPEPS(latest);
+      renderInventoryAlerts();
+      refreshActiveTab();
+    });
+  }
 
   container.innerHTML = `
     <div class="module-header">
@@ -1103,29 +1139,6 @@ function attachFarmaciaEventListeners(container) {
   if (kardexSearch) kardexSearch.addEventListener('input', () => renderRecepcionKardexTab());
   if (kardexFilter) kardexFilter.addEventListener('change', () => renderRecepcionKardexTab());
 
-  // Tipo de venta externa
-  container.addEventListener('change', (e) => {
-    const saleTypeSelect = e.target.closest('#pharmacy-sale-type');
-    if (saleTypeSelect && selectedMedicineForSale) {
-      const type = saleTypeSelect.value;
-      const priceDisplay = document.getElementById('prev-med-price');
-      const qtyLabel = document.getElementById('lbl-pharmacy-med-qty');
-      const priceTitle = document.getElementById('lbl-prev-price-title');
-
-      if (priceDisplay) {
-        if (type === 'presentacion') {
-          priceDisplay.textContent = `Q${parseFloat(selectedMedicineForSale.precio_presentacion).toFixed(2)}`;
-          if (qtyLabel) qtyLabel.textContent = `Cantidad (${selectedMedicineForSale.presentation || 'Caja'}(s))`;
-          if (priceTitle) priceTitle.textContent = "Precio Presentación";
-        } else {
-          priceDisplay.textContent = `Q${parseFloat(selectedMedicineForSale.precio_unitario).toFixed(2)}`;
-          if (qtyLabel) qtyLabel.textContent = `Cantidad (${selectedMedicineForSale.unidad_dispensable || 'Tableta'}(s))`;
-          if (priceTitle) priceTitle.textContent = "Precio Unitario";
-        }
-      }
-    }
-  });
-
   // Autocomplete de Medicamentos
   setupPharmacyAutocomplete(container);
 }
@@ -1135,12 +1148,13 @@ function setupPharmacyAutocomplete(container) {
   if (!medSearchInput) return;
 
   medSearchInput.addEventListener('input', (e) => {
-    const query = e.target.value.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const cleanQuery = e.target.value.trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const queryTerms = cleanQuery.split(/\s+/).filter(Boolean);
     const autocompleteList = container.querySelector('#pharmacy-autocomplete-list');
     if (!autocompleteList) return;
 
     autocompleteList.innerHTML = '';
-    if (query.trim().length < 2) {
+    if (cleanQuery.length < 2) {
       autocompleteList.style.display = 'none';
       return;
     }
@@ -1150,22 +1164,35 @@ function setupPharmacyAutocomplete(container) {
     const medications = appState.medications || [];
 
     const matches = medications.filter(m => {
-      const nameMatch = (m.name || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(query);
-      const genericMatch = (m.generic || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(query);
-      return nameMatch || genericMatch;
+      if (!m || !m.name) return false;
+      const haystack = `${m.name || ''} ${m.generic || ''} ${m.category || ''} ${m.lote || ''} ${m.presentation || ''}`
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+      return queryTerms.every(term => haystack.includes(term));
+    }).sort((a, b) => {
+      const aStock = getAvailableStockPEPS(appState, a.id);
+      const bStock = getAvailableStockPEPS(appState, b.id);
+      if ((aStock > 0) !== (bStock > 0)) return bStock > 0 ? 1 : -1;
+      const aNorm = (a.name || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const bNorm = (b.name || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const aStarts = aNorm.startsWith(cleanQuery);
+      const bStarts = bNorm.startsWith(cleanQuery);
+      if (aStarts !== bStarts) return aStarts ? -1 : 1;
+      return aNorm.localeCompare(bNorm, 'es');
     });
 
     if (matches.length === 0) {
       autocompleteList.innerHTML = `
         <div style="padding: 10px; color: var(--text-muted); font-size: 0.85rem; font-style: italic;">
-          Medicamento no encontrado en el catálogo.
+          Medicamento no encontrado en el catálogo (${medications.length} registrados).
         </div>
       `;
       autocompleteList.style.display = 'block';
       return;
     }
 
-    matches.slice(0, 8).forEach(match => {
+    matches.slice(0, 25).forEach(match => {
       const item = document.createElement('div');
       item.style.cssText = `
         padding: 8px 12px;
@@ -1173,21 +1200,21 @@ function setupPharmacyAutocomplete(container) {
         border-bottom: 1px solid rgba(255,255,255,0.05);
         font-size: 0.85rem;
       `;
-      const enrichedMatch = enrichMedication(match);
       const availableUnits = getAvailableStockPEPS(appState, match.id);
-      const friendlyStock = formatStockFriendly(availableUnits, enrichedMatch.unidades_por_presentacion, enrichedMatch.presentation, enrichedMatch.unidad_dispensable);
+      const friendlyStock = formatHierarchicalStock(availableUnits, match);
 
       item.innerHTML = `
         <strong style="color: var(--accent-primary);">${match.name}</strong> 
-        <span style="font-size: 0.75rem; color: var(--text-muted); margin-left: 5px;">(${match.generic || 'Sin genérico'} - ${match.presentation})</span><br>
-        <span style="font-size: 0.72rem; color: var(--text-muted);">Stock PEPS: ${friendlyStock}</span>
-        <strong style="color: var(--accent-success); float: right; margin-top: -10px;">Q${parseFloat(match.price).toFixed(2)}</strong>
+        <span style="font-size: 0.75rem; color: var(--text-muted); margin-left: 5px;">(${match.generic || 'Sin genérico'} - ${match.presentation || 'Unidad'}${match.lote ? ` · Lote: ${match.lote}` : ''})</span><br>
+        <span style="font-size: 0.72rem; color: ${availableUnits > 0 ? '#10b981' : '#ef4444'};">Stock: ${friendlyStock}</span>
+        <strong style="color: var(--accent-success); float: right; margin-top: -10px;">Q${parseFloat(match.price || 0).toFixed(2)}</strong>
       `;
 
       item.addEventListener('click', () => {
         selectedMedicineForSale = match;
         const salesPres = getMedicationSalesPresentations(match);
-        const hierarchicalStock = formatHierarchicalStock(match.stock, match);
+        const liveUnits = getAvailableStockPEPS(appState, match.id);
+        const hierarchicalStock = formatHierarchicalStock(liveUnits, match);
 
         document.getElementById('prev-med-name').textContent = match.name;
         document.getElementById('prev-med-generic').textContent = match.generic || 'N/D';
@@ -1936,24 +1963,28 @@ function renderRecepcionKardexTab() {
   const reqList = document.getElementById('requisiciones-f02-list');
   if (!tbody) return;
 
-  const searchQuery = (document.getElementById('kardex-search-input')?.value || '').toLowerCase().trim();
+  const rawSearch = (document.getElementById('kardex-search-input')?.value || '').trim();
+  const normSearch = rawSearch.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const searchTerms = normSearch.split(/\s+/).filter(Boolean);
   const filterStatus = document.getElementById('kardex-filter-status')?.value || 'with_stock';
 
-  let batches = (state.almacenKardexPEPS || []).filter(b => b.activo !== false);
+  let batches = (state.almacenKardexPEPS || []).filter(b => b && b.activo !== false);
 
-  if (filterStatus === 'with_stock') {
+  // Cuando hay texto en el buscador, buscar también en lotes con stock 0 para no ocultar medicamentos registrados
+  if (filterStatus === 'with_stock' && searchTerms.length === 0) {
     batches = batches.filter(b => (b.stockActual || 0) > 0);
   } else if (filterStatus === 'thermo') {
     batches = batches.filter(b => b.esTermolabil === true);
   }
 
-  if (searchQuery) {
-    batches = batches.filter(b => 
-      (b.medicationName && b.medicationName.toLowerCase().includes(searchQuery)) ||
-      (b.lote && b.lote.toLowerCase().includes(searchQuery)) ||
-      (b.factura && b.factura.toLowerCase().includes(searchQuery)) ||
-      (b.proveedor && b.proveedor.toLowerCase().includes(searchQuery))
-    );
+  if (searchTerms.length > 0) {
+    batches = batches.filter(b => {
+      const hay = `${b.medicationName || ''} ${b.generic || ''} ${b.lote || ''} ${b.factura || ''} ${b.proveedor || ''}`
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+      return searchTerms.every(t => hay.includes(t));
+    });
   }
 
   batches.sort((a, b) => new Date(a.fechaIngreso) - new Date(b.fechaIngreso));

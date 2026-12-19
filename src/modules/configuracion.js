@@ -1,5 +1,5 @@
 // src/modules/configuracion.js
-import { getAppState, saveAppState, saveCatalogDirectly, removeFromFirestore, purgeAllDatabases, saveDocumentsBatch, purgeCollectionFromFirestore, resetToOfficialDatabase } from '../main.js';
+import { getAppState, saveAppState, saveCatalogDirectly, saveCatalogsAtomic, removeFromFirestore, purgeAllDatabases, saveDocumentsBatch, purgeCollectionFromFirestore, resetToOfficialDatabase } from '../main.js';
 import * as XLSX from 'xlsx';
 import mammoth from 'mammoth';
 import { findExistingPatientByDpi, isGenericDpi } from '../utils/patientDpiValidator.js';
@@ -436,6 +436,12 @@ export function renderConfiguracion(container) {
             </div>
           </div>
 
+          <!-- Buscador rápido en vivo para la tabla del catálogo -->
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; flex-wrap: wrap;">
+            <input type="text" id="catalog-table-search-input" placeholder="🔍 Filtrar tabla por nombre comercial, genérico, categoría o lote..." autocomplete="off" style="flex: 1; min-width: 240px; padding: 8px 12px; border-radius: 6px; border: 1px solid rgba(0, 242, 254, 0.35); background: var(--bg-card); color: var(--text-primary); font-size: 0.88rem;">
+            <span id="catalog-table-count-badge" style="font-size: 0.78rem; color: var(--text-muted); font-weight: 600; white-space: nowrap;"></span>
+          </div>
+
           <!-- Tabla con listado de items -->
           <div style="overflow-x: auto;">
             <table style="width: 100%; border-collapse: collapse; text-align: left;">
@@ -825,11 +831,21 @@ export function renderConfiguracion(container) {
       if (!confirm("¿Está seguro de que desea eliminar este item del catálogo?")) return;
       const id = deleteBtn.getAttribute('data-id');
       const stateObj = getAppState();
-      stateObj[activeCatalogType] = stateObj[activeCatalogType].filter(x => x.id !== id);
-      removeFromFirestore(activeCatalogType, id).catch(() => {});
-      saveCatalogDirectly(activeCatalogType, stateObj[activeCatalogType]);
-      saveAppState(stateObj, { immediate: true });
-      renderCatalogTable();
+      const nextList = JSON.parse(JSON.stringify(stateObj[activeCatalogType] || [])).filter(x => x && x.id !== id);
+      deleteBtn.disabled = true;
+      try {
+        await saveCatalogsAtomic({ [activeCatalogType]: nextList });
+        stateObj[activeCatalogType] = nextList;
+        removeFromFirestore(activeCatalogType, id).catch(() => {});
+        if (activeCatalogType === 'medications') {
+          populateMedicationSearchDropdown();
+        }
+        renderCatalogTable();
+      } catch (err) {
+        console.error('[Catálogo] Error eliminando item:', err);
+        alert(`❌ No se pudo eliminar el elemento en la base de datos.\n\nDetalle: ${err.message || err}`);
+        deleteBtn.disabled = false;
+      }
       return;
     }
 
@@ -992,16 +1008,17 @@ export function renderConfiguracion(container) {
           return;
         }
 
-        let itemObj = {};
+        const nextMeds = JSON.parse(JSON.stringify(appState.medications || []));
+        let itemObj = null;
         if (id) {
-          itemObj = appState.medications.find(x => x.id === id);
+          itemObj = nextMeds.find(x => x && x.id === id);
           if (!itemObj) {
             itemObj = { id: id };
-            appState.medications.unshift(itemObj);
+            nextMeds.unshift(itemObj);
           }
         } else {
-          itemObj.id = 'm-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4);
-          appState.medications.unshift(itemObj);
+          itemObj = { id: 'm-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4) };
+          nextMeds.unshift(itemObj);
         }
 
         const genericName = document.getElementById('c-spec-generic')?.value.trim() || '';
@@ -1057,6 +1074,27 @@ export function renderConfiguracion(container) {
         itemObj.precio_unitario = calculatedUnitPrice;
         itemObj.updatedAt = new Date().toISOString();
 
+        // Sincronizar también el lote automático en almacenKardexPEPS para que Farmacia refleje el stock y datos al instante
+        const nextKardex = JSON.parse(JSON.stringify(appState.almacenKardexPEPS || []));
+        let kardexChanged = false;
+        const medBatches = nextKardex.filter(b => b && b.medicationId === itemObj.id && b.activo !== false);
+        if (medBatches.length > 0) {
+          medBatches.forEach(b => {
+            b.medicationName = itemObj.name;
+            b.generic = itemObj.generic;
+            b.presentation = itemObj.presentation;
+            b.unidad_dispensable = itemObj.unidad_dispensable;
+            b.unidades_por_presentacion = itemObj.unidades_por_presentacion;
+            if (itemObj.lote) b.lote = itemObj.lote;
+            if (itemObj.vencimiento) b.fechaVencimiento = itemObj.vencimiento;
+            b.precioVenta = itemObj.price;
+          });
+          if (medBatches.length === 1) {
+            medBatches[0].stockActual = stock;
+          }
+          kardexChanged = true;
+        }
+
         const submitBtn = e.target.querySelector('button[type="submit"]');
         const prevBtnText = submitBtn ? submitBtn.textContent : '';
         if (submitBtn) {
@@ -1064,23 +1102,25 @@ export function renderConfiguracion(container) {
           submitBtn.textContent = '⏳ Guardando en la nube...';
         }
 
-        let cloudSynced = false;
         try {
-          cloudSynced = await saveCatalogDirectly('medications', appState.medications);
-          await saveAppState(appState, { immediate: true });
+          const payload = { medications: nextMeds };
+          if (kardexChanged) payload.almacenKardexPEPS = nextKardex;
+          await saveCatalogsAtomic(payload);
+          appState.medications = nextMeds;
+          if (kardexChanged) appState.almacenKardexPEPS = nextKardex;
+
+          populateMedicationSearchDropdown();
+          renderCatalogTable();
+          resetPharmacyForm();
+          alert(`✅ Medicamento "${commercialName}" guardado y sincronizado en tiempo real en la nube para todos los usuarios (Farmacia, Catálogo y Recetario).`);
+        } catch (err) {
+          console.error('[Catálogo Farmacia] Error guardando medicamento en Firestore:', err);
+          alert(`❌ No se pudo guardar "${commercialName}" en la base de datos.\n\nDetalle técnico: ${err.message || err}\n\nVerifique su conexión a internet e intente guardar nuevamente.`);
         } finally {
           if (submitBtn) {
             submitBtn.disabled = false;
             submitBtn.textContent = prevBtnText || 'Guardar';
           }
-        }
-
-        renderCatalogTable();
-        resetPharmacyForm();
-        if (cloudSynced) {
-          alert("✅ Medicamento guardado y sincronizado en tiempo real en la nube para todos los usuarios.");
-        } else {
-          alert("⚠️ Guardado localmente, pero no se pudo confirmar la sincronización en la nube. Verifica tu conexión a internet e intenta guardar nuevamente.");
         }
         return;
       }
@@ -1150,18 +1190,25 @@ export function renderConfiguracion(container) {
   });
 
   // 3. Change events
-  container.addEventListener('change', (e) => {
+  container.addEventListener('change', async (e) => {
     // catalog inline price change
     if (e.target && e.target.classList.contains('catalog-price-input') && activeCatalogType) {
       const id = e.target.getAttribute('data-id');
       const newPrice = parseFloat(e.target.value) || 0;
       const appState = getAppState();
-      const list = appState[activeCatalogType] || [];
-      const item = list.find(x => x.id === id);
+      const nextList = JSON.parse(JSON.stringify(appState[activeCatalogType] || []));
+      const item = nextList.find(x => x && x.id === id);
       if (item) {
         item.price = newPrice;
-        saveCatalogDirectly(activeCatalogType, appState[activeCatalogType]);
-        saveAppState(appState, { immediate: true });
+        item.updatedAt = new Date().toISOString();
+        try {
+          await saveCatalogsAtomic({ [activeCatalogType]: nextList });
+          appState[activeCatalogType] = nextList;
+        } catch (err) {
+          console.error('[Catálogo] Error actualizando precio:', err);
+          alert(`❌ No se pudo guardar el nuevo precio en la nube: ${err.message || err}`);
+          renderCatalogTable();
+        }
       }
       return;
     }
@@ -2082,6 +2129,16 @@ function openCatalogConfig(type) {
     }
   }
 
+  // Limpiar buscador de tabla al abrir catálogo y enlazar evento
+  const tableSearchInput = document.getElementById('catalog-table-search-input');
+  if (tableSearchInput) {
+    tableSearchInput.value = '';
+    if (!tableSearchInput.dataset.bound) {
+      tableSearchInput.dataset.bound = 'true';
+      tableSearchInput.addEventListener('input', () => renderCatalogTable());
+    }
+  }
+
   renderCatalogTable();
 }
 
@@ -2134,13 +2191,36 @@ function renderCatalogTable() {
   }
 
   const appState = getAppState();
-  const list = appState[activeCatalogType] || [];
+  const fullList = appState[activeCatalogType] || [];
+  const rawQuery = (document.getElementById('catalog-table-search-input')?.value || '').trim();
+  const normQuery = rawQuery.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const queryTerms = normQuery.split(/\s+/).filter(Boolean);
+
+  const list = queryTerms.length === 0
+    ? fullList
+    : fullList.filter(item => {
+        if (!item) return false;
+        const hay = `${item.name || ''} ${item.generic || ''} ${item.category || ''} ${item.lote || ''} ${item.presentation || ''}`
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        return queryTerms.every(t => hay.includes(t));
+      });
+
+  const tableCountBadge = document.getElementById('catalog-table-count-badge');
+  if (tableCountBadge) {
+    tableCountBadge.textContent = queryTerms.length > 0
+      ? `Mostrando ${list.length} de ${fullList.length} registros`
+      : `Total: ${fullList.length} registros`;
+  }
 
   if (list.length === 0) {
     configTableBody.innerHTML = `
       <tr>
         <td colspan="${isLab ? 6 : 4}" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">
-          No hay elementos registrados en este catálogo.
+          ${queryTerms.length > 0
+            ? `No se encontraron coincidencias para "${rawQuery}" en ${fullList.length} registros.`
+            : 'No hay elementos registrados en este catálogo.'}
         </td>
       </tr>
     `;
@@ -2318,7 +2398,7 @@ function processFileImport() {
   }
 }
 
-function processImportedRows(rows) {
+async function processImportedRows(rows) {
   if (!rows || rows.length === 0) {
     alert("No se encontraron registros en el archivo.");
     return;
@@ -2442,12 +2522,20 @@ function processImportedRows(rows) {
     count++;
   }
 
-  // Guardar estado inmediatamente en catálogo consolidado (incluyendo _v2 para medicamentos)
-  appState[activeCatalogType] = catalog;
-  saveCatalogDirectly(activeCatalogType, appState[activeCatalogType]);
-  saveAppState(appState, { immediate: true });
-  
-  // Renderizar la tabla de inmediato
+  // Guardar estado inmediatamente de forma atómica en catálogo consolidado (incluyendo _v2 para medicamentos)
+  try {
+    await saveCatalogsAtomic({ [activeCatalogType]: catalog });
+    appState[activeCatalogType] = catalog;
+  } catch (impErr) {
+    console.error('[Importación Masiva] Error guardando en Firestore:', impErr);
+    alert(`❌ Error guardando la importación masiva en la base de datos: ${impErr.message || impErr}`);
+    return;
+  }
+
+  // Renderizar dropdown y tabla de inmediato
+  if (activeCatalogType === 'medications') {
+    populateMedicationSearchDropdown();
+  }
   renderCatalogTable();
   
   // Reset de campos de importación
@@ -2459,8 +2547,8 @@ function processImportedRows(rows) {
   if (importFileName) importFileName.textContent = 'Ningún archivo seleccionado';
   if (btnProcessImport) btnProcessImport.style.display = 'none';
 
-  // Guardar en Firestore en segundo plano usando lotes asíncronos para evitar bloquear el hilo principal
-  if (newItemsList.length > 0) {
+  // Para catálogos legacy (no medicamentos), mantener respaldo por lotes si aplica
+  if (newItemsList.length > 0 && activeCatalogType !== 'medications') {
     (async () => {
       try {
         const chunkSize = 500;
