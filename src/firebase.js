@@ -678,6 +678,8 @@ export function initRealtimeFirestore(onFirstLoad) {
       let hasCatalogMedicationsV2 = false;
       let hasCatalogEncamamiento = false;
       let hasCatalogEncamamientoV2 = false;
+      let hasCatalogEmergencias = false;
+      let hasCatalogEmergenciasV2 = false;
       let hasCatalogConsultationTypes = false;
       let hasCatalogCompras = false;
       let hasCatalogContabilidad = false;
@@ -904,8 +906,18 @@ export function initRealtimeFirestore(onFirstLoad) {
           }
           return;
         }
-        if (dId === 'catalog_emergencias') {
+        if (dId === 'catalog_emergencias_v2') {
+          hasCatalogEmergenciasV2 = true;
+          hasCatalogEmergencias = true;
+          emergenciasList.length = 0;
           emergenciasList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_emergencias') {
+          hasCatalogEmergencias = true;
+          if (!hasCatalogEmergenciasV2) {
+            emergenciasList.push(...(dData.items || []));
+          }
           return;
         }
 
@@ -937,7 +949,13 @@ export function initRealtimeFirestore(onFirstLoad) {
             encamamientosList.push(cleanDoc);
           }
         }
-        else if (type === 'emergencias') emergenciasList.push(cleanDoc);
+        else if (type === 'emergencias') {
+          if (hasCatalogEmergencias) {
+            deleteDoc(docSnap.ref).catch(() => {});
+          } else {
+            emergenciasList.push(cleanDoc);
+          }
+        }
         else if (type === 'bajasInventario') bajasList.push(cleanDoc);
         else if (type === 'almacenKardexPEPS') kardexList.push(cleanDoc);
         else if (type === 'recepcionesTecnicas') recepcionesList.push(cleanDoc);
@@ -1362,6 +1380,8 @@ export function initRealtimeFirestore(onFirstLoad) {
           let hasCatalogMedicationsV2Fb = false;
           let hasCatalogEncamamientoFb = false;
           let hasCatalogEncamamientoV2Fb = false;
+          let hasCatalogEmergenciasFb = false;
+          let hasCatalogEmergenciasV2Fb = false;
           let hasCatalogEmployeesFb = false;
           let hasCatalogEmployeesV2Fb = false;
           let hasCatalogNominasFb = false;
@@ -1580,8 +1600,18 @@ export function initRealtimeFirestore(onFirstLoad) {
               }
               return;
             }
-            if (dId === 'catalog_emergencias') {
+            if (dId === 'catalog_emergencias_v2') {
+              hasCatalogEmergenciasV2Fb = true;
+              hasCatalogEmergenciasFb = true;
+              emergenciasList.length = 0;
               emergenciasList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_emergencias') {
+              hasCatalogEmergenciasFb = true;
+              if (!hasCatalogEmergenciasV2Fb) {
+                emergenciasList.push(...(dData.items || []));
+              }
               return;
             }
 
@@ -1597,7 +1627,9 @@ export function initRealtimeFirestore(onFirstLoad) {
             else if (type === 'encamamiento') {
               if (!hasCatalogEncamamientoFb) encamamientosList.push(cleanDoc);
             }
-            else if (type === 'emergencias') emergenciasList.push(cleanDoc);
+            else if (type === 'emergencias') {
+              if (!hasCatalogEmergenciasFb) emergenciasList.push(cleanDoc);
+            }
             else if (type === 'bajasInventario') bajasList.push(cleanDoc);
             else if (type === 'almacenKardexPEPS') kardexList.push(cleanDoc);
             else if (type === 'recepcionesTecnicas') recepcionesList.push(cleanDoc);

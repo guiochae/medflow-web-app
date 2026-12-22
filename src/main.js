@@ -426,6 +426,7 @@ function dedupeCatalogArray(items) {
 const V2_AUTHORITATIVE_CATALOGS = new Set([
   'medications',
   'encamamiento',
+  'emergencias',
   'administracion_employees',
   'administracion_enfermeria_cambios',
   'administracion_enfermeria_roles'

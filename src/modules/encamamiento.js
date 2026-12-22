@@ -1,4 +1,5 @@
-import { getAppState, saveAppState, saveCatalogDirectly, getActivePatientId, setActivePatientId } from '../main.js';
+import { getAppState, saveAppState, saveCatalogDirectly, saveCatalogsAtomic, getActivePatientId, setActivePatientId } from '../main.js';
+import { savePatientToFirestore } from '../firebase.js';
 import { showAdmissionReportsModal, generateAndPrintAdmissionReports } from './admissionReports.js';
 
 function enrichMedication(m) {
@@ -491,7 +492,11 @@ function renderHospitalizationDashboard() {
   const activeHosp = (state.encamamiento || []).find(h => h.patientId === patient.id && h.status === 'Activo');
 
   if (!activeHosp) {
-    // Si el paciente seleccionado no está hospitalizado, mostrar tarjeta de ingreso + tablero de camas ocupadas
+    const pastHosps = (state.encamamiento || [])
+      .filter(h => h && h.patientId === patient.id && h.status !== 'Activo')
+      .sort((a, b) => new Date(b.dischargeDate || b.admissionDate || 0) - new Date(a.dischargeDate || a.admissionDate || 0));
+
+    // Si el paciente seleccionado no está hospitalizado, mostrar tarjeta de ingreso + historial de egresos (si existe) + tablero de camas ocupadas
     dashboardArea.innerHTML = `
       <div style="display: flex; flex-direction: column; gap: 1.25rem;">
         <div class="glass-card" style="padding: 1.5rem; border-top: 3px solid var(--accent-secondary); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
@@ -500,7 +505,7 @@ function renderHospitalizationDashboard() {
             <div>
               <h2 style="margin: 0; font-family: var(--font-heading); color: var(--text-primary); font-size: 1.2rem;">${patient.name}</h2>
               <p style="color: var(--text-muted); margin: 3px 0 0 0; font-size: 0.84rem;">
-                Este paciente no tiene una hospitalización activa en este momento.
+                Este paciente no tiene una hospitalización activa en este momento.${pastHosps.length > 0 ? ` (${pastHosps.length} egreso(s) guardado(s) en historial)` : ''}
               </p>
             </div>
           </div>
@@ -508,6 +513,28 @@ function renderHospitalizationDashboard() {
             🛌 Iniciar Ingreso Hospitalario
           </button>
         </div>
+
+        ${pastHosps.length > 0 ? `
+          <div class="glass-card" style="padding: 1.25rem; border-left: 4px solid #10b981;">
+            <h3 style="margin: 0 0 10px 0; font-size: 1rem; color: #10b981;">📜 Historial de Hospitalizaciones y Altas (${pastHosps.length})</h3>
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+              ${pastHosps.map(ep => `
+                <div style="background: rgba(255,255,255,0.02); border: 1px solid var(--border-color); border-radius: 6px; padding: 10px 12px; font-size: 0.82rem;">
+                  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 5px;">
+                    <strong>🛌 ${ep.roomName || 'Habitación'} &bull; Dr. ${ep.doctorName || 'Médico'}</strong>
+                    <span style="background: rgba(16,185,129,0.16); color: #10b981; padding: 2px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700;">✅ ${ep.status || 'Finalizado'}</span>
+                  </div>
+                  <div style="font-size: 0.76rem; color: var(--text-muted); margin-bottom: 5px;">
+                    📅 <strong>Ingreso:</strong> ${ep.admissionDate ? new Date(ep.admissionDate).toLocaleString('es-GT') : 'N/D'} &bull;
+                    🏁 <strong>Alta:</strong> ${ep.dischargeDate ? new Date(ep.dischargeDate).toLocaleString('es-GT') : 'N/D'}
+                  </div>
+                  <div><strong>Diagnóstico:</strong> ${ep.admissionReason || 'N/D'}</div>
+                  ${ep.epicrisis ? `<div style="margin-top: 4px; color: var(--text-muted);"><strong>Epicrisis de Egreso:</strong> ${ep.epicrisis}</div>` : ''}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        ` : ''}
 
         ${buildOccupiedBedsSectionHtml(state)}
       </div>
@@ -703,7 +730,7 @@ function renderActiveTabContent(activeHosp, patient) {
     document.getElementById('btn-ord-imgs').addEventListener('click', () => showImgsOrderModal());
 
     // Bind evolution form submit
-    document.getElementById('hosp-evolution-form').addEventListener('submit', (e) => {
+    document.getElementById('hosp-evolution-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const docId = document.getElementById('hosp-evo-doctor').value;
       const docObj = state.users.find(u => u.id === docId);
@@ -726,12 +753,20 @@ function renderActiveTabContent(activeHosp, patient) {
         imagingStudies: [...tempImgs]
       };
 
-      // 1. Guardar la evolución en el expediente de Encamamiento
-      activeHosp.evolutions = activeHosp.evolutions || [];
-      activeHosp.evolutions.push(evolutionRecord);
+      // 1. Buscar siempre la referencia fresca en memoria (evita referencias obsoletas tras onSnapshot)
+      const liveState = getAppState();
+      const nextEnc = JSON.parse(JSON.stringify(liveState.encamamiento || []));
+      const targetHosp = nextEnc.find(h => h && h.id === activeHosp.id);
+      const targetPatient = (liveState.patients || []).find(p => p && p.id === patient.id);
+
+      if (targetHosp) {
+        if (dietVal) targetHosp.dietType = dietVal;
+        targetHosp.evolutions = targetHosp.evolutions || [];
+        targetHosp.evolutions.push(evolutionRecord);
+      }
 
       // 2. Migrar medicamentos a Recetario y Farmacia
-      if (tempMeds.length > 0) {
+      if (tempMeds.length > 0 && targetPatient) {
         const recipeId = 'r-' + Date.now();
         const hospRecipe = {
           id: recipeId,
@@ -751,16 +786,17 @@ function renderActiveTabContent(activeHosp, patient) {
           dispenseStatus: 'Pendiente',
           isHospitalization: true
         };
-        patient.prescriptions = patient.prescriptions || [];
-        patient.prescriptions.unshift(hospRecipe);
+        targetPatient.prescriptions = targetPatient.prescriptions || [];
+        targetPatient.prescriptions.unshift(hospRecipe);
         
-        // Agregar a los consumos acumulados
-        activeHosp.consumedMedicines = activeHosp.consumedMedicines || [];
-        activeHosp.consumedMedicines.push(...tempMeds);
+        if (targetHosp) {
+          targetHosp.consumedMedicines = targetHosp.consumedMedicines || [];
+          targetHosp.consumedMedicines.push(...tempMeds);
+        }
       }
 
       // 3. Migrar laboratorio a órdenes locales
-      if (tempLabs.length > 0) {
+      if (tempLabs.length > 0 && targetPatient) {
         tempLabs.forEach(lab => {
           const labId = 'lab-order-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
           const labOrder = {
@@ -773,16 +809,18 @@ function renderActiveTabContent(activeHosp, patient) {
             stage: 'procesar',
             isHospitalization: true
           };
-          patient.localLabs = patient.localLabs || [];
-          patient.localLabs.unshift(labOrder);
+          targetPatient.localLabs = targetPatient.localLabs || [];
+          targetPatient.localLabs.unshift(labOrder);
           
-          activeHosp.consumedLabs = activeHosp.consumedLabs || [];
-          activeHosp.consumedLabs.push(lab);
+          if (targetHosp) {
+            targetHosp.consumedLabs = targetHosp.consumedLabs || [];
+            targetHosp.consumedLabs.push(lab);
+          }
         });
       }
 
       // 4. Migrar imagenología a órdenes de estudio
-      if (tempImgs.length > 0) {
+      if (tempImgs.length > 0 && targetPatient) {
         const imgId = 'o-' + Date.now();
         const imgOrder = {
           id: imgId,
@@ -793,15 +831,28 @@ function renderActiveTabContent(activeHosp, patient) {
           generalNotes: `Estudio Hospitalización: ${noteVal}`,
           isHospitalization: true
         };
-        patient.studyOrders = patient.studyOrders || [];
-        patient.studyOrders.unshift(imgOrder);
+        targetPatient.studyOrders = targetPatient.studyOrders || [];
+        targetPatient.studyOrders.unshift(imgOrder);
 
-        activeHosp.consumedImaging = activeHosp.consumedImaging || [];
-        activeHosp.consumedImaging.push(...tempImgs);
+        if (targetHosp) {
+          targetHosp.consumedImaging = targetHosp.consumedImaging || [];
+          targetHosp.consumedImaging.push(...tempImgs);
+        }
       }
 
-      // Guardar todo el estado
-      saveAppState(state);
+      // Guardar atómicamente en Firestore
+      try {
+        await saveCatalogsAtomic({ encamamiento: nextEnc });
+        liveState.encamamiento = nextEnc;
+        if (targetPatient && (tempMeds.length > 0 || tempLabs.length > 0 || tempImgs.length > 0)) {
+          targetPatient.updatedAt = new Date().toISOString();
+          await savePatientToFirestore(targetPatient);
+        }
+      } catch (err) {
+        console.error('[Encamamiento] Error guardando evolución:', err);
+        alert(`❌ No se pudo guardar la evolución en la base de datos: ${err.message || err}`);
+        return;
+      }
 
       // Limpiar temporales
       tempMeds = [];
@@ -852,7 +903,7 @@ function renderActiveTabContent(activeHosp, patient) {
     `;
 
     // Bind nursing form submit
-    document.getElementById('hosp-nursing-form').addEventListener('submit', (e) => {
+    document.getElementById('hosp-nursing-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const nurseName = document.getElementById('hosp-nurse-name').value;
       const noteVal = document.getElementById('hosp-nurse-note').value;
@@ -864,12 +915,23 @@ function renderActiveTabContent(activeHosp, patient) {
         note: noteVal
       };
 
-      activeHosp.nursingNotes = activeHosp.nursingNotes || [];
-      activeHosp.nursingNotes.push(nursingRecord);
+      const liveState = getAppState();
+      const nextEnc = JSON.parse(JSON.stringify(liveState.encamamiento || []));
+      const targetHosp = nextEnc.find(h => h && h.id === activeHosp.id);
+      if (targetHosp) {
+        targetHosp.nursingNotes = targetHosp.nursingNotes || [];
+        targetHosp.nursingNotes.push(nursingRecord);
+      }
 
-      saveAppState(state);
-      alert("Nota de enfermería registrada exitosamente.");
-      renderHospitalizationDashboard();
+      try {
+        await saveCatalogsAtomic({ encamamiento: nextEnc });
+        liveState.encamamiento = nextEnc;
+        alert("Nota de enfermería registrada exitosamente.");
+        renderHospitalizationDashboard();
+      } catch (err) {
+        console.error('[Encamamiento] Error guardando nota de enfermería:', err);
+        alert(`❌ No se pudo guardar la nota de enfermería: ${err.message || err}`);
+      }
     });
 
     renderNursingHistory(activeHosp);
@@ -949,7 +1011,7 @@ function renderActiveTabContent(activeHosp, patient) {
     }
 
     // Bind vitals form submit
-    document.getElementById('hosp-vitals-form').addEventListener('submit', (e) => {
+    document.getElementById('hosp-vitals-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const t = parseFloat(document.getElementById('h-temp').value);
       const sys = parseInt(document.getElementById('h-bp-sys').value);
@@ -980,12 +1042,21 @@ function renderActiveTabContent(activeHosp, patient) {
         bmi: bmi
       };
 
-      patient.vitalSigns = patient.vitalSigns || [];
-      patient.vitalSigns.unshift(vitalsObj);
-
-      saveAppState(state);
-      alert("Signos vitales registrados exitosamente.");
-      renderHospitalizationDashboard();
+      const liveState = getAppState();
+      const targetPatient = (liveState.patients || []).find(p => p && p.id === patient.id);
+      if (targetPatient) {
+        targetPatient.vitalSigns = targetPatient.vitalSigns || [];
+        targetPatient.vitalSigns.unshift(vitalsObj);
+        targetPatient.updatedAt = new Date().toISOString();
+        try {
+          await savePatientToFirestore(targetPatient);
+          saveAppState(liveState);
+          alert("Signos vitales registrados exitosamente.");
+          renderHospitalizationDashboard();
+        } catch (err) {
+          alert(`❌ Error al guardar signos vitales: ${err.message || err}`);
+        }
+      }
     });
 
     renderVitalsHistoryTable(patient);
@@ -1311,15 +1382,16 @@ export function renderAdmissionForm(targetPatientId = null, prefilledData = null
     doctorSelect.innerHTML = doctors.map(d => `<option value="${d.id}">${d.name}</option>`).join('');
   }
 
-  // Poblar habitaciones dropdown (6 habitaciones disponibles)
+  // Poblar habitaciones dropdown (6 habitaciones disponibles, normalizando acentos para evitar duplicados como Habitacion 1 vs Habitación 1)
   const roomSelect = document.getElementById('adm-room');
   const rooms = getHospitalRooms(state);
-  const activeHosps = (state.encamamiento || []).filter(h => h.status === 'Activo');
-  const occupiedRoomNames = activeHosps.map(h => h.roomName);
+  const normRoom = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  const activeHosps = (state.encamamiento || []).filter(h => h && h.status === 'Activo');
+  const occupiedRoomNames = new Set(activeHosps.map(h => normRoom(h.roomName)));
 
   if (roomSelect) {
     roomSelect.innerHTML = rooms.map(r => {
-      const isOccupied = occupiedRoomNames.includes(r.name);
+      const isOccupied = occupiedRoomNames.has(normRoom(r.name));
       return `<option value="${r.id}" ${isOccupied ? 'disabled style="color:var(--text-muted); font-style:italic;"' : ''}>${r.name} ${isOccupied ? '(Ocupada ❌)' : '(Disponible 🟢)'}</option>`;
     }).join('');
   }
@@ -1375,7 +1447,7 @@ export function renderAdmissionForm(targetPatientId = null, prefilledData = null
   });
 
   // Bind Form Submit
-  document.getElementById('hosp-admission-form').addEventListener('submit', (e) => {
+  document.getElementById('hosp-admission-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const pId = document.getElementById('adm-patient').value;
     if (!pId) {
@@ -1429,10 +1501,6 @@ export function renderAdmissionForm(targetPatientId = null, prefilledData = null
       bmi: patientObj.bmi || 24.2
     };
 
-    // Actualizar signos del paciente
-    patientObj.vitalSigns = patientObj.vitalSigns || [];
-    patientObj.vitalSigns.unshift(vitalsObj);
-
     // Crear expediente de Encamamiento
     const hospId = 'hosp-' + Date.now();
     const hospitalizationRecord = {
@@ -1463,16 +1531,28 @@ export function renderAdmissionForm(targetPatientId = null, prefilledData = null
       consumedImaging: prefilledData && prefilledData.consumedImaging ? prefilledData.consumedImaging : []
     };
 
-    state.encamamiento = state.encamamiento || [];
-    state.encamamiento.unshift(hospitalizationRecord);
+    const liveState = getAppState();
+    const freshPatient = (liveState.patients || []).find(p => p && p.id === pId) || patientObj;
+    const nextEnc = JSON.parse(JSON.stringify(liveState.encamamiento || []));
+    nextEnc.unshift(hospitalizationRecord);
 
-    forceBedsOverview = false;
-    setActivePatientId(pId);
-    saveCatalogDirectly('encamamiento', state.encamamiento);
-    saveAppState(state, { immediate: true });
-
-    alert(`Ingreso hospitalario completado para el paciente ${patientObj.name} en ${roomName}`);
-    renderEncamamiento(document.getElementById('module-container'));
+    try {
+      await saveCatalogsAtomic({ encamamiento: nextEnc });
+      liveState.encamamiento = nextEnc;
+      if (freshPatient) {
+        freshPatient.vitalSigns = freshPatient.vitalSigns || [];
+        freshPatient.vitalSigns.unshift(vitalsObj);
+        freshPatient.updatedAt = new Date().toISOString();
+        await savePatientToFirestore(freshPatient);
+      }
+      forceBedsOverview = false;
+      setActivePatientId(pId);
+      alert(`✅ Ingreso hospitalario completado y guardado en la nube para ${freshPatient.name} en ${roomName}.`);
+      renderEncamamiento(document.getElementById('module-container'));
+    } catch (err) {
+      console.error('[Encamamiento] Error guardando ingreso:', err);
+      alert(`❌ No se pudo guardar el ingreso en la base de datos: ${err.message || err}`);
+    }
   });
 }
 
@@ -1544,67 +1624,139 @@ function renderDischargeForm(activeHosp, patient) {
     renderHospitalizationDashboard();
   });
 
-  // Submit discharge
-  document.getElementById('hosp-discharge-form').addEventListener('submit', async (e) => {
+  // Submit discharge (operando siempre sobre referencias frescas + persistencia atómica confirmada)
+  const dischargeForm = document.getElementById('hosp-discharge-form');
+  dischargeForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const epicrisisVal = document.getElementById('dis-epicrisis').value;
+    const epicrisisVal = document.getElementById('dis-epicrisis').value.trim();
+    const submitBtn = dischargeForm.querySelector('button[type="submit"]');
+    const origBtnText = submitBtn ? submitBtn.textContent : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '⏳ Guardando alta y liberando habitación...';
+    }
 
-    // 1. Marcar expediente como finalizado
-    activeHosp.status = 'Finalizado';
-    activeHosp.dischargeDate = new Date().toISOString();
-    activeHosp.epicrisis = epicrisisVal;
+    try {
+      const liveState = getAppState();
+      const nowIso = new Date().toISOString();
+      const nextEncamamiento = JSON.parse(JSON.stringify(liveState.encamamiento || []));
 
-    // 2. Compilar listado de desglose de factura
-    const details = [
-      { description: `Hospitalización - Estancia (${daysIn} días a Q${roomRate}/día) - Hab. ${activeHosp.roomName}`, amount: roomTotal }
-    ];
+      // Localizar SIEMPRE el registro fresco por ID en el estado actual (evita referencias huérfanas tras onSnapshot)
+      const targetHosp = nextEncamamiento.find(h => h && h.id === activeHosp.id);
+      if (!targetHosp) {
+        throw new Error('No se encontró el registro de hospitalización en la base de datos actual.');
+      }
 
-    if (activeHosp.consumedMedicines && activeHosp.consumedMedicines.length > 0) {
-      activeHosp.consumedMedicines.forEach(m => {
-        const amt = m.costo_calculado !== undefined ? parseFloat(m.costo_calculado) : (parseFloat(m.price) * parseInt(m.qty));
-        const displayQty = m.tipoPrescripcion === 'dosis' 
-          ? `${m.cantidad_o_dosis} dosis`
-          : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} uds` : `${m.qty} cajas`);
-        details.push({ description: `Hospitalización - Med: ${m.name} (Cant: ${displayQty})`, amount: amt });
+      // 1. Marcar expediente como finalizado (y cerrar cualquier duplicado activo del mismo paciente)
+      const dischargedByName = liveState.currentUser?.name || 'Médico Tratante';
+      targetHosp.status = 'Finalizado';
+      targetHosp.dischargeDate = nowIso;
+      targetHosp.epicrisis = epicrisisVal;
+      targetHosp.dischargedBy = dischargedByName;
+      targetHosp.updatedAt = nowIso;
+
+      nextEncamamiento.forEach(h => {
+        if (h && h.id !== targetHosp.id && h.patientId === patient.id && h.status === 'Activo') {
+          h.status = 'Finalizado';
+          h.dischargeDate = nowIso;
+          h.epicrisis = h.epicrisis || epicrisisVal;
+          h.dischargedBy = dischargedByName;
+          h.updatedAt = nowIso;
+        }
       });
+
+      // 2. Compilar listado de desglose de factura desde el registro fresco
+      const details = [
+        { description: `Hospitalización - Estancia (${daysIn} días a Q${roomRate}/día) - Hab. ${targetHosp.roomName}`, amount: roomTotal }
+      ];
+
+      if (targetHosp.consumedMedicines && targetHosp.consumedMedicines.length > 0) {
+        targetHosp.consumedMedicines.forEach(m => {
+          const amt = m.costo_calculado !== undefined ? parseFloat(m.costo_calculado) : (parseFloat(m.price) * parseInt(m.qty));
+          const displayQty = m.tipoPrescripcion === 'dosis' 
+            ? `${m.cantidad_o_dosis} dosis`
+            : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} uds` : `${m.qty} cajas`);
+          details.push({ description: `Hospitalización - Med: ${m.name} (Cant: ${displayQty})`, amount: amt });
+        });
+      }
+
+      if (targetHosp.consumedLabs && targetHosp.consumedLabs.length > 0) {
+        targetHosp.consumedLabs.forEach(l => {
+          details.push({ description: `Hospitalización - Lab: ${l.name}`, amount: parseFloat(l.price) });
+        });
+      }
+
+      if (targetHosp.consumedImaging && targetHosp.consumedImaging.length > 0) {
+        targetHosp.consumedImaging.forEach(i => {
+          details.push({ description: `Hospitalización - Imagen: ${i.name}`, amount: parseFloat(i.price) });
+        });
+      }
+
+      // 3. Crear pre-factura pendiente y grabar el expediente completo en el historial permanente del paciente
+      const newBill = {
+        id: 'FAC-HOSP-' + Date.now(),
+        date: nowIso,
+        concept: `Hospitalización y Encamamiento - Alta Médica (Exp. ${targetHosp.id})`,
+        details: details,
+        diagnosis: targetHosp.admissionReason,
+        total: grandTotal,
+        status: 'Pendiente'
+      };
+
+      const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
+      if (patientObj) {
+        patientObj.billingHistory = patientObj.billingHistory || [];
+        const billExists = patientObj.billingHistory.some(b => b && b.concept && b.concept.includes(targetHosp.id));
+        if (!billExists) {
+          patientObj.billingHistory.unshift(newBill);
+        }
+
+        // Guardar copia permanente del episodio de hospitalización y epicrisis en el historial del paciente
+        patientObj.hospitalizationHistory = patientObj.hospitalizationHistory || [];
+        const histIdx = patientObj.hospitalizationHistory.findIndex(x => x && x.id === targetHosp.id);
+        const historySummary = {
+          id: targetHosp.id,
+          roomName: targetHosp.roomName || 'Habitación',
+          doctorName: targetHosp.doctorName || 'Médico Tratante',
+          admissionDate: targetHosp.admissionDate,
+          dischargeDate: nowIso,
+          daysIn,
+          admissionReason: targetHosp.admissionReason || '',
+          epicrisis: epicrisisVal,
+          dischargedBy: dischargedByName,
+          evolutionsCount: (targetHosp.evolutions || []).length,
+          nursingNotesCount: (targetHosp.nursingNotes || []).length,
+          totalBilled: grandTotal,
+          status: 'Finalizado'
+        };
+        if (histIdx >= 0) {
+          patientObj.hospitalizationHistory[histIdx] = historySummary;
+        } else {
+          patientObj.hospitalizationHistory.unshift(historySummary);
+        }
+        patientObj.updatedAt = nowIso;
+      }
+
+      // 4. Confirmar escritura ATÓMICA en Firestore (encamamiento v2 + historial del paciente) ANTES de refrescar UI
+      await saveCatalogsAtomic({ encamamiento: nextEncamamiento });
+      liveState.encamamiento = nextEncamamiento;
+
+      if (patientObj) {
+        await savePatientToFirestore(patientObj);
+      }
+
+      forceBedsOverview = true;
+      setActivePatientId(null);
+      alert(`✅ Alta autorizada para ${patient.name}.\n\nLa ${targetHosp.roomName || 'habitación'} fue liberada permanentemente, el historial del paciente quedó guardado y la pre-factura por Q${grandTotal.toFixed(2)} fue enviada a Facturación.`);
+      renderEncamamiento(document.getElementById('module-container'));
+    } catch (err) {
+      console.error('[Encamamiento] Error procesando Alta Médica:', err);
+      alert(`❌ No se pudo completar el Alta Médica en la base de datos.\n\nDetalle técnico: ${err.message || err}\n\nVerifique su conexión e intente nuevamente.`);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origBtnText;
+      }
     }
-
-    if (activeHosp.consumedLabs && activeHosp.consumedLabs.length > 0) {
-      activeHosp.consumedLabs.forEach(l => {
-        details.push({ description: `Hospitalización - Lab: ${l.name}`, amount: parseFloat(l.price) });
-      });
-    }
-
-    if (activeHosp.consumedImaging && activeHosp.consumedImaging.length > 0) {
-      activeHosp.consumedImaging.forEach(i => {
-        details.push({ description: `Hospitalización - Imagen: ${i.name}`, amount: parseFloat(i.price) });
-      });
-    }
-
-    // 3. Crear factura pendiente en el paciente
-    const newBill = {
-      id: 'FAC-HOSP-' + Date.now(),
-      date: new Date().toISOString(),
-      concept: `Hospitalización y Encamamiento - Alta Médica (Exp. ${activeHosp.id})`,
-      details: details,
-      diagnosis: activeHosp.admissionReason,
-      total: grandTotal,
-      status: 'Pendiente'
-    };
-
-    const patientObj = state.patients.find(p => p.id === patient.id);
-    if (patientObj) {
-      patientObj.billingHistory = patientObj.billingHistory || [];
-      patientObj.billingHistory.unshift(newBill);
-      patientObj.updatedAt = new Date().toISOString();
-    }
-
-    await saveCatalogDirectly('encamamiento', state.encamamiento);
-    await saveAppState(state, { immediate: true });
-
-    forceBedsOverview = true;
-    alert(`✅ Alta autorizada para ${patient.name}. La habitación ${activeHosp.roomName || ''} fue liberada y la pre-factura por Q${grandTotal.toFixed(2)} fue enviada a Facturación.`);
-    renderEncamamiento(document.getElementById('module-container'));
   });
 }
 

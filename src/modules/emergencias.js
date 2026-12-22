@@ -1,6 +1,6 @@
 // src/modules/emergencias.js
-import { getAppState, saveAppState, saveCatalogDirectly, getActivePatientId, setActivePatientId, router } from '../main.js';
-import { removeDocument, firestoreState } from '../firebase.js';
+import { getAppState, saveAppState, saveCatalogDirectly, saveCatalogsAtomic, getActivePatientId, setActivePatientId, router } from '../main.js';
+import { removeDocument, firestoreState, savePatientToFirestore } from '../firebase.js';
 import { renderAdmissionForm } from './encamamiento.js';
 import { showAdmissionReportsModal, generateAndPrintAdmissionReports } from './admissionReports.js';
 import logoUrl from '../assets/logo.jpg';
@@ -1293,7 +1293,7 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
   });
 
   // Bind Form Submit
-  document.getElementById('emerg-admission-form').addEventListener('submit', (e) => {
+  document.getElementById('emerg-admission-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const pId = document.getElementById('adm-patient').value;
     if (!pId) {
@@ -1301,10 +1301,11 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
       return;
     }
 
-    const patientObj = state.patients.find(p => p.id === pId);
+    const liveState = getAppState();
+    const patientObj = (liveState.patients || []).find(p => p && p.id === pId) || state.patients.find(p => p.id === pId);
     const bedName = document.getElementById('adm-bed').value;
     const docId = document.getElementById('adm-doctor').value;
-    const docObj = state.users.find(u => u.id === docId);
+    const docObj = (liveState.users || state.users || []).find(u => u && u.id === docId);
     const triageVal = document.getElementById('adm-triage').value;
     const stayCostVal = parseFloat(document.getElementById('adm-stay-cost').value) || 0;
     const reasonSummary = document.getElementById('adm-reason-summary').value;
@@ -1319,8 +1320,9 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
     const ox = parseInt(document.getElementById('adm-vit-ox').value);
     const glu = document.getElementById('adm-vit-glu').value ? parseInt(document.getElementById('adm-vit-glu').value) : null;
 
+    const nowIso = new Date().toISOString();
     const vitalsObj = {
-      date: new Date().toISOString(),
+      date: nowIso,
       temp: t,
       bp_systolic: sys,
       bp_diastolic: dia,
@@ -1333,10 +1335,6 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
       bmi: patientObj.bmi || 24.2
     };
 
-    // Actualizar signos del paciente
-    patientObj.vitalSigns = patientObj.vitalSigns || [];
-    patientObj.vitalSigns.unshift(vitalsObj);
-
     // Crear expediente de emergencia
     const emergId = 'emerg-' + Date.now();
     const emergRecord = {
@@ -1344,17 +1342,18 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
       patientId: pId,
       patientName: patientObj.name,
       bedName: bedName,
-      doctorName: docObj.name,
-      doctorId: docObj.id,
+      doctorName: docObj ? docObj.name : 'Médico de Turno',
+      doctorId: docObj ? docObj.id : docId,
       triageColor: triageVal,
       stayCost: stayCostVal,
       admissionReason: reasonSummary,
       admissionDetail: reasonDetail,
-      admissionDate: new Date().toISOString(),
+      admissionDate: nowIso,
       dischargeDate: null,
       status: 'Activo',
       initialVitals: vitalsObj,
       evolutions: [],
+      prescriptions: [],
       nursingNotes: [],
       consumedMedicines: [],
       consumedSupplies: [],
@@ -1362,16 +1361,27 @@ function renderEmergAdmissionForm(targetPatientId = null, preselectedBed = null)
       consumedImaging: []
     };
 
-    state.emergencias = state.emergencias || [];
-    state.emergencias.unshift(emergRecord);
+    const nextEmergencias = JSON.parse(JSON.stringify(liveState.emergencias || []));
+    nextEmergencias.unshift(emergRecord);
 
-    forceEmergBedsOverview = false;
-    setActivePatientId(pId);
-    saveCatalogDirectly('emergencias', state.emergencias);
-    saveAppState(state, { immediate: true });
+    try {
+      await saveCatalogsAtomic({ emergencias: nextEmergencias });
+      liveState.emergencias = nextEmergencias;
+      if (patientObj) {
+        patientObj.vitalSigns = patientObj.vitalSigns || [];
+        patientObj.vitalSigns.unshift(vitalsObj);
+        patientObj.updatedAt = nowIso;
+        await savePatientToFirestore(patientObj);
+      }
 
-    alert(`Ingreso a Emergencia completado para el paciente ${patientObj.name} en la ${bedName}`);
-    renderEmergencias(document.getElementById('module-container'));
+      forceEmergBedsOverview = false;
+      setActivePatientId(pId);
+      alert(`✅ Ingreso a Emergencia guardado en la nube para ${patientObj.name} en la ${bedName}.`);
+      renderEmergencias(document.getElementById('module-container'));
+    } catch (err) {
+      console.error('[Emergencias] Error guardando ingreso:', err);
+      alert(`❌ No se pudo guardar el ingreso en la base de datos: ${err.message || err}`);
+    }
   });
 
   initEmergVoiceDictation(dashboardArea);
@@ -1540,15 +1550,17 @@ function renderEvolucionTab(activeEmerg, patient) {
   }
 
   // Bind Evolutions Form Submit
-  document.getElementById('emerg-evolution-form').addEventListener('submit', (e) => {
+  document.getElementById('emerg-evolution-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const noteVal = document.getElementById('emerg-evo-note').value;
     const docId = document.getElementById('emerg-evo-doctor').value;
-    const docObj = state.users.find(u => u.id === docId);
+    const liveState = getAppState();
+    const docObj = (liveState.users || state.users || []).find(u => u && u.id === docId);
 
+    const nowIso = new Date().toISOString();
     const newEvo = {
       id: 'evo-' + Date.now(),
-      date: new Date().toISOString(),
+      date: nowIso,
       doctorName: docObj ? docObj.name : 'Médico',
       doctorId: docObj ? docObj.id : docId,
       note: noteVal,
@@ -1557,49 +1569,73 @@ function renderEvolucionTab(activeEmerg, patient) {
       images: []
     };
 
-    activeEmerg.evolutions = activeEmerg.evolutions || [];
-    activeEmerg.evolutions.push(newEvo);
+    const nextEmergencias = JSON.parse(JSON.stringify(liveState.emergencias || []));
+    const targetEmerg = nextEmergencias.find(em => em && em.id === activeEmerg.id);
+    if (targetEmerg) {
+      targetEmerg.evolutions = targetEmerg.evolutions || [];
+      targetEmerg.evolutions.push(newEvo);
+    }
 
-    // Persistir en el registro de paciente
-    const patientObj = (state.patients || []).find(p => p.id === patient.id);
+    const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
     if (patientObj) {
       patientObj.emergencyEvolutions = patientObj.emergencyEvolutions || [];
       patientObj.emergencyEvolutions.push({ ...newEvo, emergId: activeEmerg.id });
+      patientObj.updatedAt = nowIso;
     }
 
-    saveAppState(state);
-    alert("Nota de evolución guardada correctamente.");
-    renderEvolucionTab(activeEmerg, patient);
+    try {
+      await saveCatalogsAtomic({ emergencias: nextEmergencias });
+      liveState.emergencias = nextEmergencias;
+      if (patientObj) await savePatientToFirestore(patientObj);
+      alert("Nota de evolución guardada correctamente.");
+      renderEmergDashboard();
+    } catch (err) {
+      console.error('[Emergencias] Error guardando evolución:', err);
+      alert(`❌ No se pudo guardar la nota de evolución: ${err.message || err}`);
+    }
   });
 
   // Bind Prescriptions Form Submit
-  document.getElementById('emerg-prescription-form').addEventListener('submit', (e) => {
+  document.getElementById('emerg-prescription-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const ordersVal = document.getElementById('emerg-evo-orders-manual').value;
     const docId = document.getElementById('emerg-presc-doctor').value;
-    const docObj = state.users.find(u => u.id === docId);
+    const liveState = getAppState();
+    const docObj = (liveState.users || state.users || []).find(u => u && u.id === docId);
 
+    const nowIso = new Date().toISOString();
     const newPresc = {
       id: 'presc-' + Date.now(),
-      date: new Date().toISOString(),
+      date: nowIso,
       doctorName: docObj ? docObj.name : 'Médico',
       doctorId: docObj ? docObj.id : docId,
       orders: ordersVal
     };
 
-    activeEmerg.prescriptions = activeEmerg.prescriptions || [];
-    activeEmerg.prescriptions.push(newPresc);
+    const nextEmergencias = JSON.parse(JSON.stringify(liveState.emergencias || []));
+    const targetEmerg = nextEmergencias.find(em => em && em.id === activeEmerg.id);
+    if (targetEmerg) {
+      targetEmerg.prescriptions = targetEmerg.prescriptions || [];
+      targetEmerg.prescriptions.push(newPresc);
+    }
 
-    // Persistir en el registro de paciente
-    const patientObj = (state.patients || []).find(p => p.id === patient.id);
+    const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
     if (patientObj) {
       patientObj.emergencyPrescriptions = patientObj.emergencyPrescriptions || [];
       patientObj.emergencyPrescriptions.push({ ...newPresc, emergId: activeEmerg.id });
+      patientObj.updatedAt = nowIso;
     }
 
-    saveAppState(state);
-    alert("Prescripción guardada correctamente.");
-    renderEvolucionTab(activeEmerg, patient);
+    try {
+      await saveCatalogsAtomic({ emergencias: nextEmergencias });
+      liveState.emergencias = nextEmergencias;
+      if (patientObj) await savePatientToFirestore(patientObj);
+      alert("Prescripción guardada correctamente.");
+      renderEmergDashboard();
+    } catch (err) {
+      console.error('[Emergencias] Error guardando prescripción:', err);
+      alert(`❌ No se pudo guardar la prescripción: ${err.message || err}`);
+    }
   });
 
   // Bind Print Evolutions
@@ -2407,37 +2443,52 @@ function renderEnfermeriaTab(activeEmerg, patient) {
   });
 
   // Bind Note Submit
-  document.getElementById('emerg-nursing-form').addEventListener('submit', (e) => {
+  document.getElementById('emerg-nursing-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const noteVal = document.getElementById('emerg-nurse-note').value;
+    const liveState = getAppState();
+    const nowIso = new Date().toISOString();
 
     const newNursingNote = {
       id: 'nn-' + Date.now(),
-      date: new Date().toISOString(),
+      date: nowIso,
+      nurseName: liveState.currentUser?.name || 'Enfermero/a',
       note: noteVal,
       supplies: [...tempNurseSupplies]
     };
 
-    activeEmerg.nursingNotes = activeEmerg.nursingNotes || [];
-    activeEmerg.nursingNotes.push(newNursingNote);
+    const nextEmergencias = JSON.parse(JSON.stringify(liveState.emergencias || []));
+    const targetEmerg = nextEmergencias.find(em => em && em.id === activeEmerg.id);
+    if (targetEmerg) {
+      targetEmerg.nursingNotes = targetEmerg.nursingNotes || [];
+      targetEmerg.nursingNotes.push(newNursingNote);
+      targetEmerg.consumedSupplies = targetEmerg.consumedSupplies || [];
+      targetEmerg.consumedSupplies.push(...tempNurseSupplies);
+    }
 
-    // Mudar insumos a los consumos globales de la emergencia
-    activeEmerg.consumedSupplies = activeEmerg.consumedSupplies || [];
-    activeEmerg.consumedSupplies.push(...tempNurseSupplies);
+    const catalogsToSave = { emergencias: nextEmergencias };
+    if (tempNurseSupplies.length > 0) {
+      const nextMeds = JSON.parse(JSON.stringify(liveState.medications || []));
+      tempNurseSupplies.forEach(ts => {
+        const med = nextMeds.find(m => m && m.id === ts.id);
+        if (med) {
+          med.stock = Math.max(0, (parseInt(med.stock) || 0) - (parseInt(ts.qty) || 0));
+        }
+      });
+      catalogsToSave.medications = nextMeds;
+    }
 
-    // Descontar inventario de insumos
-    tempNurseSupplies.forEach(ts => {
-      const med = state.medications.find(m => m.id === ts.id);
-      if (med) {
-        med.stock = Math.max(0, med.stock - ts.qty);
-      }
-    });
-
-    tempNurseSupplies = [];
-    saveAppState(state);
-
-    alert("Nota de enfermería guardada e insumos cargados correctamente.");
-    renderEmergDashboard();
+    try {
+      await saveCatalogsAtomic(catalogsToSave);
+      liveState.emergencias = nextEmergencias;
+      if (catalogsToSave.medications) liveState.medications = catalogsToSave.medications;
+      tempNurseSupplies = [];
+      alert("Nota de enfermería guardada e insumos cargados correctamente.");
+      renderEmergDashboard();
+    } catch (err) {
+      console.error('[Emergencias] Error guardando nota de enfermería:', err);
+      alert(`❌ No se pudo guardar la nota de enfermería: ${err.message || err}`);
+    }
   });
 
   // Bind Vitals Modal button
@@ -2533,7 +2584,7 @@ function showVitalsModal(patient) {
     </form>
   `;
 
-  document.getElementById('emerg-vitals-form').addEventListener('submit', (e) => {
+  document.getElementById('emerg-vitals-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const t = parseFloat(document.getElementById('v-temp').value);
     const sys = parseInt(document.getElementById('v-bpsys').value);
@@ -2543,8 +2594,12 @@ function showVitalsModal(patient) {
     const ox = parseInt(document.getElementById('v-ox').value);
     const glu = document.getElementById('v-glu').value ? parseInt(document.getElementById('v-glu').value) : null;
 
+    const liveState = getAppState();
+    const targetPatient = (liveState.patients || []).find(p => p && p.id === patient.id) || patient;
+    const nowIso = new Date().toISOString();
+
     const vitalsObj = {
-      date: new Date().toISOString(),
+      date: nowIso,
       temp: t,
       bp_systolic: sys,
       bp_diastolic: dia,
@@ -2552,18 +2607,24 @@ function showVitalsModal(patient) {
       resp_rate: rr,
       oxygen: ox,
       glucose: glu,
-      weight: patient.weight || 70.0,
-      height: patient.height || 1.70,
-      bmi: patient.bmi || 24.2
+      weight: targetPatient.weight || 70.0,
+      height: targetPatient.height || 1.70,
+      bmi: targetPatient.bmi || 24.2
     };
 
-    patient.vitalSigns = patient.vitalSigns || [];
-    patient.vitalSigns.unshift(vitalsObj);
+    targetPatient.vitalSigns = targetPatient.vitalSigns || [];
+    targetPatient.vitalSigns.unshift(vitalsObj);
+    targetPatient.updatedAt = nowIso;
 
-    saveAppState(state);
-    modal.style.display = 'none';
-    alert("Signos vitales guardados correctamente.");
-    renderEmergDashboard();
+    try {
+      await savePatientToFirestore(targetPatient);
+      saveAppState(liveState);
+      modal.style.display = 'none';
+      alert("Signos vitales guardados correctamente.");
+      renderEmergDashboard();
+    } catch (err) {
+      alert(`❌ Error al guardar signos vitales: ${err.message || err}`);
+    }
   });
 
   modal.style.display = 'flex';
@@ -2661,9 +2722,14 @@ function renderDischargeForm(activeEmerg, patient) {
   const state = getAppState();
   const currentUser = state.currentUser;
 
-  // Validar que el alta la emita el médico tratante
-  if (currentUser.name !== activeEmerg.doctorName && currentUser.id !== activeEmerg.doctorId) {
-    alert(`❌ ACCESO DENEGADO:\nEl cierre clínico del ingreso de emergencias solo puede ser realizado por el médico tratante asignado: ${activeEmerg.doctorName}.`);
+  // Validar que el alta la emita el médico tratante asignado o Administrador / Médico 1
+  const roleNorm = String(currentUser?.role || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const isAdminOrMed1 = roleNorm.includes('admin') || roleNorm.includes('medico 1') || roleNorm.includes('medico_1') || roleNorm.includes('medico1') || currentUser?.id === 'Admin' || currentUser?.id === 'u-med-1';
+  const normDoc = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\./g, '').replace(/\s+/g, ' ').trim();
+  const isAssignedDoctor = (currentUser?.id && activeEmerg.doctorId && currentUser.id === activeEmerg.doctorId) || (normDoc(currentUser?.name) && normDoc(currentUser?.name) === normDoc(activeEmerg.doctorName));
+
+  if (!isAdminOrMed1 && !isAssignedDoctor) {
+    alert(`❌ ACCESO DENEGADO:\nEl cierre clínico del ingreso de emergencias solo puede ser realizado por el médico tratante asignado (${activeEmerg.doctorName}) o por Administración.`);
     return;
   }
 
@@ -2725,165 +2791,208 @@ function renderDischargeForm(activeEmerg, patient) {
     renderEmergDashboard();
   });
 
+  // Helper compartido para compilar cargos + finalizar/transferir sobre referencias FRESCAS y persistir atómicamente
+  const finalizeEmergencyEpisode = async (targetStatus, epicrisisVal) => {
+    const liveState = getAppState();
+    const nowIso = new Date().toISOString();
+    const nextEmergencias = JSON.parse(JSON.stringify(liveState.emergencias || []));
+
+    // Localizar SIEMPRE el registro fresco por ID (evita referencias obsoletas tras onSnapshot)
+    const targetEmerg = nextEmergencias.find(em => em && em.id === activeEmerg.id);
+    if (!targetEmerg) {
+      throw new Error('No se encontró el expediente de emergencia en la base de datos actual.');
+    }
+
+    const dischargedByName = liveState.currentUser?.name || 'Médico Tratante';
+    targetEmerg.status = targetStatus;
+    targetEmerg.dischargeDate = nowIso;
+    targetEmerg.epicrisis = epicrisisVal;
+    targetEmerg.dischargedBy = dischargedByName;
+    targetEmerg.updatedAt = nowIso;
+
+    // Cerrar también cualquier duplicado activo del mismo paciente para garantizar que la cama quede libre
+    nextEmergencias.forEach(em => {
+      if (em && em.id !== targetEmerg.id && em.patientId === patient.id && em.status === 'Activo') {
+        em.status = targetStatus;
+        em.dischargeDate = nowIso;
+        em.epicrisis = em.epicrisis || epicrisisVal;
+        em.dischargedBy = dischargedByName;
+        em.updatedAt = nowIso;
+      }
+    });
+
+    const freshStayCost = parseFloat(targetEmerg.stayCost || 0);
+    const details = [
+      { description: `Emergencia - Estancia en ${targetEmerg.bedName} (Cargado al ingreso)`, amount: freshStayCost }
+    ];
+
+    if (targetEmerg.consumedMedicines && targetEmerg.consumedMedicines.length > 0) {
+      targetEmerg.consumedMedicines.forEach(m => {
+        const amt = parseFloat(m.costo_calculado || 0);
+        const displayQty = m.tipoPrescripcion === 'dosis' 
+          ? `${m.cantidad_o_dosis} dosis`
+          : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} uds` : `${m.qty} cajas`);
+        details.push({ description: `Emergencia - Med: ${m.name} (${displayQty})`, amount: amt });
+      });
+    }
+
+    if (targetEmerg.consumedSupplies && targetEmerg.consumedSupplies.length > 0) {
+      targetEmerg.consumedSupplies.forEach(s => {
+        details.push({ description: `Emergencia - Insumo: ${s.name} (x${s.qty})`, amount: parseFloat(s.costo_calculado || 0) });
+      });
+    }
+
+    if (targetEmerg.consumedLabs && targetEmerg.consumedLabs.length > 0) {
+      targetEmerg.consumedLabs.forEach(l => {
+        details.push({ description: `Emergencia - Lab: ${l.name}`, amount: parseFloat(l.price || 0) });
+      });
+    }
+
+    if (targetEmerg.consumedImaging && targetEmerg.consumedImaging.length > 0) {
+      targetEmerg.consumedImaging.forEach(i => {
+        details.push({ description: `Emergencia - Imagen: ${i.name}`, amount: parseFloat(i.price || 0) });
+      });
+    }
+
+    const totalAmount = details.reduce((acc, d) => acc + (parseFloat(d.amount) || 0), 0);
+    const conceptLabel = targetStatus === 'Transferido'
+      ? `Atención de Emergencias - Traslado a Encamamiento (Exp. ${targetEmerg.id})`
+      : `Atención de Emergencias y Observación - Alta Médica (Exp. ${targetEmerg.id})`;
+
+    const newBill = {
+      id: 'FAC-EMERG-' + Date.now(),
+      date: nowIso,
+      concept: conceptLabel,
+      details: details,
+      diagnosis: targetEmerg.admissionReason,
+      total: totalAmount,
+      status: 'Pendiente'
+    };
+
+    const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
+    if (patientObj) {
+      patientObj.billingHistory = patientObj.billingHistory || [];
+      const billExists = patientObj.billingHistory.some(b => b && b.concept && b.concept.includes(targetEmerg.id));
+      if (!billExists) {
+        patientObj.billingHistory.unshift(newBill);
+      }
+
+      // Guardar copia permanente del episodio de emergencia en el historial del paciente
+      patientObj.emergencyHistory = patientObj.emergencyHistory || [];
+      const histIdx = patientObj.emergencyHistory.findIndex(x => x && x.id === targetEmerg.id);
+      const historySummary = {
+        id: targetEmerg.id,
+        bedName: targetEmerg.bedName || 'Emergencia',
+        triageColor: targetEmerg.triageColor || 'Amarillo',
+        doctorName: targetEmerg.doctorName || 'Médico de Turno',
+        admissionDate: targetEmerg.admissionDate,
+        dischargeDate: nowIso,
+        admissionReason: targetEmerg.admissionReason || '',
+        admissionDetail: targetEmerg.admissionDetail || '',
+        epicrisis: epicrisisVal,
+        dischargedBy: dischargedByName,
+        evolutionsCount: (targetEmerg.evolutions || []).length,
+        prescriptionsCount: (targetEmerg.prescriptions || []).length,
+        nursingNotesCount: (targetEmerg.nursingNotes || []).length,
+        totalBilled: totalAmount,
+        status: targetStatus
+      };
+      if (histIdx >= 0) {
+        patientObj.emergencyHistory[histIdx] = historySummary;
+      } else {
+        patientObj.emergencyHistory.unshift(historySummary);
+      }
+      patientObj.updatedAt = nowIso;
+    }
+
+    // Confirmar escritura ATÓMICA en Firestore ANTES de actualizar UI
+    await saveCatalogsAtomic({ emergencias: nextEmergencias });
+    liveState.emergencias = nextEmergencias;
+
+    if (patientObj) {
+      await savePatientToFirestore(patientObj);
+    }
+
+    return { targetEmerg, totalAmount };
+  };
+
   // Transfer click
-  document.getElementById('btn-transfer-hosp').addEventListener('click', () => {
-    const epicrisisVal = document.getElementById('dis-epicrisis').value;
+  const btnTransfer = document.getElementById('btn-transfer-hosp');
+  btnTransfer.addEventListener('click', async () => {
+    const epicrisisVal = document.getElementById('dis-epicrisis').value.trim();
     if (!epicrisisVal) {
       alert("Por favor, ingrese el Resumen de egreso / Epicrisis antes de realizar el traslado.");
       return;
     }
 
-    // 1. Cargar expediente como Transferido
-    activeEmerg.status = 'Transferido';
-    activeEmerg.dischargeDate = new Date().toISOString();
-    activeEmerg.epicrisis = epicrisisVal;
+    const origText = btnTransfer.textContent;
+    btnTransfer.disabled = true;
+    btnTransfer.textContent = '⏳ Guardando traslado y liberando cama...';
 
-    // 2. Compilar desglose de factura de Emergencia
-    const details = [
-      { description: `Emergencia - Estancia en ${activeEmerg.bedName} (Cargado al ingreso)`, amount: stayCost }
-    ];
+    try {
+      const { targetEmerg, totalAmount } = await finalizeEmergencyEpisode('Transferido', epicrisisVal);
 
-    if (activeEmerg.consumedMedicines && activeEmerg.consumedMedicines.length > 0) {
-      activeEmerg.consumedMedicines.forEach(m => {
-        const amt = parseFloat(m.costo_calculado);
-        const displayQty = m.tipoPrescripcion === 'dosis' 
-          ? `${m.cantidad_o_dosis} dosis`
-          : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} uds` : `${m.qty} cajas`);
-        details.push({ description: `Emergencia - Med: ${m.name} (${displayQty})`, amount: amt });
-      });
+      alert(`✅ Paciente ${patient.name} trasladado a Encamamiento.\n\nLa ${targetEmerg.bedName || 'cama'} fue liberada permanentemente, el historial quedó guardado y la pre-factura por Q${totalAmount.toFixed(2)} fue enviada a Caja.`);
+
+      // Redirigir directamente al Formulario de Ingreso de Encamamiento
+      router('encamamiento');
+
+      // Pre-poblar el ingreso de encamamiento
+      setTimeout(() => {
+        const prefilledMedsOrders = (targetEmerg.consumedMedicines || []).map(m => {
+          const desc = m.tipoPrescripcion === 'dosis' 
+            ? `${m.cantidad_o_dosis} ${m.unidad_medida_dosis}` 
+            : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} unidades` : `${m.qty} cajas`);
+          return `${m.name} (${desc}) - Administrado en urgencias.`;
+        }).join('\n');
+
+        const prefilledData = {
+          origin: 'Emergencia',
+          chiefComplaint: `Traslado desde Emergencia (${targetEmerg.bedName}). Motivo de urgencias: ${targetEmerg.admissionReason}.\nNotas clínicas: ${targetEmerg.admissionDetail || ''}\nEpicrisis de traslado: ${epicrisisVal}`,
+          admissionReason: targetEmerg.admissionReason,
+          physicalExam: targetEmerg.admissionDetail || 'Examen físico evaluado en área de urgencias y estabilizado.',
+          vitals: targetEmerg.initialVitals,
+          medsOrders: prefilledMedsOrders,
+          consumedMedicines: [] // Los medicamentos se cobran en el cierre de Emergencias, Encamamiento inicia fresco.
+        };
+
+        renderAdmissionForm(patient.id, prefilledData);
+      }, 150);
+    } catch (err) {
+      console.error('[Emergencias] Error procesando traslado:', err);
+      alert(`❌ No se pudo completar el traslado en la base de datos: ${err.message || err}`);
+      btnTransfer.disabled = false;
+      btnTransfer.textContent = origText;
     }
-
-    if (activeEmerg.consumedSupplies && activeEmerg.consumedSupplies.length > 0) {
-      activeEmerg.consumedSupplies.forEach(s => {
-        details.push({ description: `Emergencia - Insumo: ${s.name} (x${s.qty})`, amount: parseFloat(s.costo_calculado) });
-      });
-    }
-
-    if (activeEmerg.consumedLabs && activeEmerg.consumedLabs.length > 0) {
-      activeEmerg.consumedLabs.forEach(l => {
-        details.push({ description: `Emergencia - Lab: ${l.name}`, amount: parseFloat(l.price) });
-      });
-    }
-
-    if (activeEmerg.consumedImaging && activeEmerg.consumedImaging.length > 0) {
-      activeEmerg.consumedImaging.forEach(i => {
-        details.push({ description: `Emergencia - Imagen: ${i.name}`, amount: parseFloat(i.price) });
-      });
-    }
-
-    // 3. Crear pre-factura del área de emergencias
-    const newBill = {
-      id: 'FAC-EMERG-' + Date.now(),
-      date: new Date().toISOString(),
-      concept: `Atención de Emergencias - Traslado a Encamamiento (Exp. ${activeEmerg.id})`,
-      details: details,
-      diagnosis: activeEmerg.admissionReason,
-      total: grandTotal,
-      status: 'Pendiente'
-    };
-
-    const patientObj = state.patients.find(p => p.id === patient.id);
-    patientObj.billingHistory = patientObj.billingHistory || [];
-    patientObj.billingHistory.unshift(newBill);
-
-    saveCatalogDirectly('emergencias', state.emergencias);
-    saveAppState(state, { immediate: true });
-
-    alert(`Paciente ${patient.name} trasladado. Se envió la pre-factura de Emergencia por valor de Q${grandTotal.toFixed(2)} a Caja.`);
-
-    // 4. Redirigir directamente al Formulario de Ingreso de Encamamiento
-    router('encamamiento');
-
-    // Pre-poblar el ingreso de encamamiento
-    setTimeout(() => {
-      const container = document.getElementById('module-container');
-      
-      // Armar las órdenes de medicamentos del traslado
-      const prefilledMedsOrders = (activeEmerg.consumedMedicines || []).map(m => {
-        const desc = m.tipoPrescripcion === 'dosis' 
-          ? `${m.cantidad_o_dosis} ${m.unidad_medida_dosis}` 
-          : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} unidades` : `${m.qty} cajas`);
-        return `${m.name} (${desc}) - Administrado en urgencias.`;
-      }).join('\n');
-
-      const prefilledData = {
-        origin: 'Emergencia',
-        chiefComplaint: `Traslado desde Emergencia (${activeEmerg.bedName}). Motivo de urgencias: ${activeEmerg.admissionReason}.\nNotas clínicas: ${activeEmerg.admissionDetail || ''}\nEpicrisis de traslado: ${epicrisisVal}`,
-        admissionReason: activeEmerg.admissionReason,
-        physicalExam: activeEmerg.admissionDetail || 'Examen físico evaluado en área de urgencias y estabilizado.',
-        vitals: activeEmerg.initialVitals,
-        medsOrders: prefilledMedsOrders,
-        consumedMedicines: [] // Los medicamentos se cobran en el cierre de Emergencias, Encamamiento inicia fresco.
-      };
-
-      renderAdmissionForm(patient.id, prefilledData);
-    }, 150);
   });
 
   // Submit Discharge (Alta a Casa)
-  document.getElementById('emerg-discharge-form').addEventListener('submit', (e) => {
+  const dischargeForm = document.getElementById('emerg-discharge-form');
+  dischargeForm.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const epicrisisVal = document.getElementById('dis-epicrisis').value;
-
-    // 1. Marcar expediente como finalizado
-    activeEmerg.status = 'Finalizado';
-    activeEmerg.dischargeDate = new Date().toISOString();
-    activeEmerg.epicrisis = epicrisisVal;
-
-    // 2. Compilar desglose de factura de Emergencia
-    const details = [
-      { description: `Emergencia - Estancia en ${activeEmerg.bedName} (Cargado al ingreso)`, amount: stayCost }
-    ];
-
-    if (activeEmerg.consumedMedicines && activeEmerg.consumedMedicines.length > 0) {
-      activeEmerg.consumedMedicines.forEach(m => {
-        const amt = parseFloat(m.costo_calculado);
-        const displayQty = m.tipoPrescripcion === 'dosis' 
-          ? `${m.cantidad_o_dosis} dosis`
-          : (m.tipoPrescripcion === 'unidad' ? `${m.cantidad_o_dosis} uds` : `${m.qty} cajas`);
-        details.push({ description: `Emergencia - Med: ${m.name} (${displayQty})`, amount: amt });
-      });
+    const epicrisisVal = document.getElementById('dis-epicrisis').value.trim();
+    const submitBtn = dischargeForm.querySelector('button[type="submit"]');
+    const origBtnText = submitBtn ? submitBtn.textContent : '';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = '⏳ Guardando alta y liberando cama...';
     }
 
-    if (activeEmerg.consumedSupplies && activeEmerg.consumedSupplies.length > 0) {
-      activeEmerg.consumedSupplies.forEach(s => {
-        details.push({ description: `Emergencia - Insumo: ${s.name} (x${s.qty})`, amount: parseFloat(s.costo_calculado) });
-      });
+    try {
+      const { targetEmerg, totalAmount } = await finalizeEmergencyEpisode('Finalizado', epicrisisVal);
+
+      forceEmergBedsOverview = true;
+      setActivePatientId(null);
+      alert(`✅ Alta autorizada para ${patient.name}.\n\nLa ${targetEmerg.bedName || 'cama'} fue liberada permanentemente, el historial quedó guardado y la pre-factura por Q${totalAmount.toFixed(2)} fue enviada a Facturación.`);
+      renderEmergencias(document.getElementById('module-container'));
+    } catch (err) {
+      console.error('[Emergencias] Error procesando Alta Médica:', err);
+      alert(`❌ No se pudo completar el Alta Médica en la base de datos.\n\nDetalle técnico: ${err.message || err}\n\nVerifique su conexión e intente nuevamente.`);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = origBtnText;
+      }
     }
-
-    if (activeEmerg.consumedLabs && activeEmerg.consumedLabs.length > 0) {
-      activeEmerg.consumedLabs.forEach(l => {
-        details.push({ description: `Emergencia - Lab: ${l.name}`, amount: parseFloat(l.price) });
-      });
-    }
-
-    if (activeEmerg.consumedImaging && activeEmerg.consumedImaging.length > 0) {
-      activeEmerg.consumedImaging.forEach(i => {
-        details.push({ description: `Emergencia - Imagen: ${i.name}`, amount: parseFloat(i.price) });
-      });
-    }
-
-    // 3. Crear pre-factura pendiente en el paciente
-    const newBill = {
-      id: 'FAC-EMERG-' + Date.now(),
-      date: new Date().toISOString(),
-      concept: `Atención de Emergencias y Observación - Alta Médica (Exp. ${activeEmerg.id})`,
-      details: details,
-      diagnosis: activeEmerg.admissionReason,
-      total: grandTotal,
-      status: 'Pendiente'
-    };
-
-    const patientObj = state.patients.find(p => p.id === patient.id);
-    patientObj.billingHistory = patientObj.billingHistory || [];
-    patientObj.billingHistory.unshift(newBill);
-
-    saveCatalogDirectly('emergencias', state.emergencias);
-    saveAppState(state, { immediate: true });
-
-    alert(`Alta autorizada para ${patient.name}. La pre-factura por valor de Q${grandTotal.toFixed(2)} ha sido enviada al módulo de Facturación.`);
-    forceEmergBedsOverview = true;
-    renderEmergencias(document.getElementById('module-container'));
   });
 
   initEmergVoiceDictation(dashboardArea);
@@ -2983,23 +3092,27 @@ export async function deleteEmergencyAdmission(emergId) {
   if (!emergId) return;
 
   const state = getAppState();
-  const emergIndex = (state.emergencias || []).findIndex(e => e.id === emergId);
+  const nextEmergencias = JSON.parse(JSON.stringify(state.emergencias || []));
+  const emergIndex = nextEmergencias.findIndex(e => e && e.id === emergId);
 
   if (emergIndex === -1) {
     alert("El ingreso a emergencias no fue encontrado o ya fue eliminado.");
     return;
   }
 
-  const emerg = state.emergencias[emergIndex];
+  const emerg = nextEmergencias[emergIndex];
   const patientId = emerg.patientId;
-  const patient = (state.patients || []).find(p => p.id === patientId);
+  const patient = (state.patients || []).find(p => p && p.id === patientId);
+  const nextMeds = JSON.parse(JSON.stringify(state.medications || []));
+  let medsChanged = false;
 
   // 1. Revertir insumos de bodega/enfermería administrados si hubieren
   if (Array.isArray(emerg.consumedSupplies) && emerg.consumedSupplies.length > 0) {
     emerg.consumedSupplies.forEach(s => {
-      const med = (state.medications || []).find(m => m.id === s.id);
+      const med = nextMeds.find(m => m && m.id === s.id);
       if (med && s.qty) {
         med.stock = (parseInt(med.stock) || 0) + (parseInt(s.qty) || 0);
+        medsChanged = true;
       }
     });
   }
@@ -3007,9 +3120,10 @@ export async function deleteEmergencyAdmission(emergId) {
   // 2. Revertir medicamentos si se hubiesen descontado
   if (Array.isArray(emerg.consumedMedicines) && emerg.consumedMedicines.length > 0) {
     emerg.consumedMedicines.forEach(m => {
-      const med = (state.medications || []).find(item => item.id === m.id);
+      const med = nextMeds.find(item => item && item.id === m.id);
       if (med && m.qty) {
         med.stock = (parseInt(med.stock) || 0) + (parseInt(m.qty) || 0);
+        medsChanged = true;
       }
     });
   }
@@ -3022,28 +3136,44 @@ export async function deleteEmergencyAdmission(emergId) {
     if (Array.isArray(patient.emergencyEvolutions)) {
       patient.emergencyEvolutions = patient.emergencyEvolutions.filter(ev => ev.emergId !== emergId);
     }
+    if (Array.isArray(patient.emergencyHistory)) {
+      patient.emergencyHistory = patient.emergencyHistory.filter(h => h && h.id !== emergId);
+    }
     if (Array.isArray(patient.billingHistory)) {
-      // Si se había generado una prefactura para este folio de emergencia que siga pendiente, retirarla
       patient.billingHistory = patient.billingHistory.filter(b => 
         !(b.concept && b.concept.includes(emergId)) && !(b.id && b.id.includes(emergId))
       );
     }
+    patient.updatedAt = new Date().toISOString();
   }
 
-  // 4. Remover el registro de emergencias del estado en memoria
-  state.emergencias.splice(emergIndex, 1);
-  if (firestoreState && Array.isArray(firestoreState.emergencias)) {
-    firestoreState.emergencias = firestoreState.emergencias.filter(e => e.id !== emergId);
+  // 4. Remover el registro de emergencias del arreglo a persistir
+  nextEmergencias.splice(emergIndex, 1);
+
+  // 5. Persistir atómicamente el catálogo v2 + mirror + paciente ANTES de limpiar legacy doc (evita race con onSnapshot)
+  try {
+    const catalogsToSave = { emergencias: nextEmergencias };
+    if (medsChanged) catalogsToSave.medications = nextMeds;
+    await saveCatalogsAtomic(catalogsToSave);
+    state.emergencias = nextEmergencias;
+    if (medsChanged) state.medications = nextMeds;
+    if (patient) {
+      await savePatientToFirestore(patient);
+    }
+  } catch (err) {
+    console.error('[Emergencias] Error al eliminar ingreso en Firestore:', err);
+    alert(`❌ No se pudo eliminar el ingreso en la base de datos: ${err.message || err}`);
+    return;
   }
 
-  // 5. Eliminar el documento individual en Cloud Firestore
+  // 6. Limpiar documento individual legado si existía
   try {
     await removeDocument('emergencias', emergId);
   } catch (err) {
-    console.warn("Aviso al eliminar documento en Firestore:", err);
+    console.warn("Aviso al limpiar documento legado en Firestore:", err);
   }
 
-  // 6. Si el paciente ya no tiene atenciones en emergencias y era el seleccionado, ajustar selección
+  // 7. Si el paciente ya no tiene atenciones en emergencias y era el seleccionado, ajustar selección
   if (getActivePatientId() === patientId) {
     const remainingForPatient = (state.emergencias || []).filter(e => e.patientId === patientId);
     if (remainingForPatient.length === 0) {
@@ -3056,15 +3186,7 @@ export async function deleteEmergencyAdmission(emergId) {
     }
   }
 
-  // 7. Guardar cambios en Firestore y caché local
-  try {
-    await saveCatalogDirectly('emergencias', state.emergencias);
-    await saveAppState(state, { immediate: true });
-  } catch (err) {
-    console.warn("Aviso al sincronizar appState tras eliminación:", err);
-  }
-
-  alert(`El ingreso a Emergencias de ${emerg.patientName} (${emerg.bedName || 'Emergencia'}) ha sido eliminado exitosamente.`);
+  alert(`✅ El ingreso a Emergencias de ${emerg.patientName} (${emerg.bedName || 'Emergencia'}) ha sido eliminado permanentemente.`);
 
   // 8. Refrescar listado y consola
   forceEmergBedsOverview = true;
