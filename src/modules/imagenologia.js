@@ -1,5 +1,6 @@
 // src/modules/imagenologia.js
 import { getAppState, saveAppState, getActivePatientId, setActivePatientId, isAdminUser } from '../main.js';
+import { savePatientToFirestore } from '../firebase.js';
 import { showPastConsultationDetail } from './consulta.js';
 import { syncPatientBilling } from './preconsulta.js';
 import { WATERMARK_PRINT_STYLE } from '../assets/watermarkBase64.js';
@@ -502,10 +503,16 @@ function renderOrderHistory(patient) {
             const pObj = stateObj.patients.find(p => p.id === patient.id);
             if (pObj) {
               pObj.studyOrders = (pObj.studyOrders || []).filter(item => item.id !== orderId);
-              await saveAppState(stateObj);
-              alert("🗑️ Orden de imagenología eliminada correctamente.");
-              patient.studyOrders = pObj.studyOrders;
-              renderOrderHistory(patient);
+              pObj.updatedAt = new Date().toISOString();
+              try {
+                await savePatientToFirestore(pObj, { throwOnError: true });
+                await saveAppState(stateObj);
+                alert("🗑️ Orden de imagenología eliminada permanentemente.");
+                patient.studyOrders = pObj.studyOrders;
+                renderOrderHistory(pObj);
+              } catch (err) {
+                alert(`❌ Error eliminando orden de imagenología: ${err.message || err}`);
+              }
             }
           }
         };
@@ -578,10 +585,16 @@ function renderReportHistory(patient) {
             const pObj = stateObj.patients.find(p => p.id === patient.id);
             if (pObj) {
               pObj.imagingReports = (pObj.imagingReports || []).filter(item => item.id !== reportId);
-              await saveAppState(stateObj);
-              alert("🗑️ Informe de ultrasonido eliminado correctamente.");
-              patient.imagingReports = pObj.imagingReports;
-              renderReportHistory(patient);
+              pObj.updatedAt = new Date().toISOString();
+              try {
+                await savePatientToFirestore(pObj, { throwOnError: true });
+                await saveAppState(stateObj);
+                alert("🗑️ Informe de ultrasonido eliminado permanentemente.");
+                patient.imagingReports = pObj.imagingReports;
+                renderReportHistory(pObj);
+              } catch (err) {
+                alert(`❌ Error eliminando informe de ultrasonido: ${err.message || err}`);
+              }
             }
           }
         };
@@ -956,16 +969,22 @@ function renderImgBuilder(patient, doctors) {
 
       pObj.studyOrders.unshift(newOrder);
       try { syncPatientBilling(pObj, stateObj); } catch(e){}
-      await saveAppState(stateObj);
-      alert("💾 Orden de estudios de imagenología grabada con éxito.");
-      
-      patient.studyOrders = pObj.studyOrders;
-      renderOrderHistory(patient);
-      
-      // Reset del creador
-      currentOrderImaging = [];
-      renderExternalStudiesTable();
-      document.getElementById('o-general-notes').value = '';
+      pObj.updatedAt = new Date().toISOString();
+      try {
+        await savePatientToFirestore(pObj, { throwOnError: true });
+        await saveAppState(stateObj);
+        alert("💾 Orden de estudios de imagenología grabada permanentemente.");
+        
+        patient.studyOrders = pObj.studyOrders;
+        renderOrderHistory(pObj);
+        
+        // Reset del creador
+        currentOrderImaging = [];
+        renderExternalStudiesTable();
+        document.getElementById('o-general-notes').value = '';
+      } catch (err) {
+        alert(`❌ No se pudo guardar la orden de imagenología: ${err.message || err}`);
+      }
     }
   });
 
@@ -1376,18 +1395,24 @@ function renderReportTypeFields(type, patient) {
         };
 
         pObj.imagingReports.unshift(newReport);
-        await saveAppState(stateObj);
-        alert("💾 Informe de ultrasonido grabado exitosamente.");
-        
-        patient.imagingReports = pObj.imagingReports;
-        renderReportHistory(patient);
-        
-        // Reset del selector
-        document.getElementById('rep-ultrasound-type').value = '';
-        fieldsContainer.innerHTML = '';
+        pObj.updatedAt = new Date().toISOString();
+        try {
+          await savePatientToFirestore(pObj, { throwOnError: true });
+          await saveAppState(stateObj);
+          alert("💾 Informe de ultrasonido grabado permanentemente.");
+          
+          patient.imagingReports = pObj.imagingReports;
+          renderReportHistory(pObj);
+          
+          // Reset del selector
+          document.getElementById('rep-ultrasound-type').value = '';
+          fieldsContainer.innerHTML = '';
 
-        // Auto imprimir inmediatamente
-        showUltrasoundPrintWindow(patient, newReport);
+          // Auto imprimir inmediatamente
+          showUltrasoundPrintWindow(pObj, newReport);
+        } catch (err) {
+          alert(`❌ No se pudo guardar el informe de ultrasonido: ${err.message || err}`);
+        }
       }
     });
   }

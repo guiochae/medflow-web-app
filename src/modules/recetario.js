@@ -713,14 +713,18 @@ function renderRecipeHistory(patient) {
             // Eliminar cobro asociado de farmacia (si existe en el historial de facturación)
             pObj.billingHistory = (pObj.billingHistory || []).filter(item => item.recipeId !== r.id);
             
-            patientObj.updatedAt = new Date().toISOString();
-          savePatientToFirestore(patientObj).catch(err => console.warn("Error guardando paciente en recetario:", err));
-          await saveAppState(stateObj);
-            alert("🗑️ Receta y cobro asociados eliminados correctamente.");
-            patient.prescriptions = pObj.prescriptions;
-            patient.billingHistory = pObj.billingHistory;
-            renderRecipeHistory(patient);
-            renderRecipeBuilder(patient, stateObj.users.filter(u => String(u.role || '').toLowerCase().startsWith('medico')));
+            pObj.updatedAt = new Date().toISOString();
+            try {
+              await savePatientToFirestore(pObj, { throwOnError: true });
+              await saveAppState(stateObj);
+              alert("🗑️ Receta y cobro asociados eliminados permanentemente.");
+              patient.prescriptions = pObj.prescriptions;
+              patient.billingHistory = pObj.billingHistory;
+              renderRecipeHistory(pObj);
+              renderRecipeBuilder(pObj, stateObj.users.filter(u => String(u.role || '').toLowerCase().startsWith('medico')));
+            } catch (err) {
+              alert(`❌ No se pudo eliminar la receta en la base de datos: ${err.message || err}`);
+            }
           }
         }
       });
@@ -1636,8 +1640,8 @@ function renderRecipeBuilder(patient, doctors) {
           });
 
           patientObj.updatedAt = new Date().toISOString();
-          savePatientToFirestore(patientObj).catch(err => console.warn("Error guardando paciente en recetario:", err));
-          await saveAppState(stateObj);
+          await savePatientToFirestore(patientObj, { throwOnError: true });
+          await saveAppState(stateObj, { immediate: true });
 
           // Salir del modo edición
           activeEditingRecipeId = null;
@@ -1650,7 +1654,7 @@ function renderRecipeBuilder(patient, doctors) {
 
           // Abrir modal de vista preliminar e impresión con la receta actualizada
           showPrescriptionPreviewModal(patientObj, recipeToUpdate);
-          alert("✅ Receta modificada y actualizada exitosamente.");
+          alert("✅ Receta modificada y guardada permanentemente en la base de datos.");
           return;
         }
       }
@@ -1766,8 +1770,8 @@ function renderRecipeBuilder(patient, doctors) {
       });
 
       patientObj.updatedAt = new Date().toISOString();
-      savePatientToFirestore(patientObj).catch(err => console.warn("Error guardando paciente en recetario:", err));
-      await saveAppState(stateObj);
+      await savePatientToFirestore(patientObj, { throwOnError: true });
+      await saveAppState(stateObj, { immediate: true });
 
       showPrescriptionPreviewModal(patientObj, newRecipe);
 
@@ -1777,7 +1781,7 @@ function renderRecipeBuilder(patient, doctors) {
       }
       renderCurrentMedicinesTable();
       renderRecipeHistory(patientObj);
-      alert("✅ Receta emitida y grabada exitosamente.");
+      alert("✅ Receta emitida y grabada permanentemente en la base de datos.");
     } catch (err) {
       console.error("Error al emitir/actualizar receta:", err);
       alert("Ocurrió un error al procesar la receta: " + (err.message || err));

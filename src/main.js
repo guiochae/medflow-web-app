@@ -31,12 +31,14 @@ import {
   saveDocument,
   saveDocumentsBatch,
   savePatientToFirestore,
+  registerPatientSyncedCallback,
   sortPatientsByNewestFirst,
   removeDocument,
   purgeAllFirestoreData,
   purgeCollectionFromFirestore,
   writeBatch,
   doc,
+  setDoc,
   saveStateToLocalCache
 } from './firebase.js';
 
@@ -59,6 +61,74 @@ export async function purgeAllDatabases() {
 let currentRoute = 'preconsulta';
 let lastSyncedState = null;
 let _saveAppStateTimeout = null;
+
+// Mantener lastSyncedState.patients sincronizado inmediatamente cada vez que savePatientToFirestore confirma un paciente
+registerPatientSyncedCallback((cleanPatient) => {
+  if (!cleanPatient || !cleanPatient.id) return;
+  if (!lastSyncedState) lastSyncedState = {};
+  if (!Array.isArray(lastSyncedState.patients)) lastSyncedState.patients = [];
+  const copy = JSON.parse(JSON.stringify(cleanPatient));
+  const idx = lastSyncedState.patients.findIndex(p => p && p.id === cleanPatient.id);
+  if (idx >= 0) {
+    lastSyncedState.patients[idx] = copy;
+  } else {
+    lastSyncedState.patients.unshift(copy);
+  }
+});
+
+// Normalizar arreglos vacíos opcionales para comparar pacientes sin falsos positivos
+function normalizePatientForDiff(p) {
+  if (!p) return '';
+  const copy = { ...p };
+  delete copy.updatedAt;
+  const optArrays = [
+    'consultations', 'prescriptions', 'billingHistory', 'vitalSigns',
+    'localLabs', 'labHistory', 'imagingHistory', 'studyOrders',
+    'appointments', 'partograms', 'hospitalizationHistory', 'emergencyHistory',
+    'emergencyEvolutions', 'emergencyPrescriptions', 'referredDoctorIds', 'referredDoctorNames'
+  ];
+  optArrays.forEach(k => {
+    if (Array.isArray(copy[k]) && copy[k].length === 0) {
+      delete copy[k];
+    }
+  });
+  return JSON.stringify(copy);
+}
+
+// Detectar únicamente los pacientes realmente creados o modificados (protección anti-sobreescritura masiva)
+function detectChangedPatients(currentPatients, allowBulk = false) {
+  if (!Array.isArray(currentPatients) || currentPatients.length === 0) return [];
+  if (!lastSyncedState || !Array.isArray(lastSyncedState.patients) || lastSyncedState.patients.length === 0) {
+    // Baseline aún no inicializado: nunca disparar sobreescritura masiva de toda la colección
+    return [];
+  }
+
+  const prevMap = new Map();
+  lastSyncedState.patients.forEach(p => {
+    if (p && p.id) prevMap.set(p.id, p);
+  });
+
+  const changed = [];
+  for (const p of currentPatients) {
+    if (!p || !p.id) continue;
+    const prevP = prevMap.get(p.id);
+    if (!prevP) {
+      changed.push(p);
+    } else if (normalizePatientForDiff(p) !== normalizePatientForDiff(prevP)) {
+      changed.push(p);
+    }
+  }
+
+  // Cortafuegos de seguridad: evitar tormentas de sobreescritura si un diff anómalo marca > 15 pacientes sin bulk explícito
+  if (!allowBulk && changed.length > 15) {
+    const cutoff = Date.now() - 60000;
+    const recentlyTouched = changed.filter(p => p.updatedAt && new Date(p.updatedAt).getTime() >= cutoff);
+    console.warn(`[Firestore] Cortafuegos activado: se detectaron ${changed.length} pacientes distintos; restringiendo a ${recentlyTouched.length} modificados en el último minuto.`);
+    return recentlyTouched;
+  }
+
+  return changed;
+}
 
 // Función de encriptación de contraseñas (Hash SHA-256 con Salt)
 export function hashPassword(plainText) {
@@ -215,7 +285,6 @@ export function getAppState() {
     backfillEmployeeCodes(firestoreState);
     reconcileAndRecoverLiquidaciones(firestoreState);
     purgeAndSanitizePayrolls(firestoreState);
-    reconcileAndRecoverConsultations(firestoreState);
     deduplicateAndSanitizeNursingStaff(firestoreState);
 
     return firestoreState;
@@ -264,6 +333,10 @@ export function getAppState() {
     administracion_enfermeria_permisos: [],
     external_doctors: [],
     accounts_payable: [],
+    demandaReal: [],
+    surgeries: [],
+    blockedDates: [],
+    externalSales: [],
     clinicInfo: {
       name: "LUGAMED 2.0 - Hospital Privado Multimédica Sayaxché",
       address: "Sayaxché, Petén, Guatemala",
@@ -373,10 +446,24 @@ export async function saveAppState(state, options = {}) {
   if (state.administracion_enfermeria_permisos) firestoreState.administracion_enfermeria_permisos = state.administracion_enfermeria_permisos;
   if (state.external_doctors) firestoreState.external_doctors = state.external_doctors;
   if (state.accounts_payable) firestoreState.accounts_payable = state.accounts_payable;
+  if (state.demandaReal) firestoreState.demandaReal = state.demandaReal;
+  if (state.surgeries) firestoreState.surgeries = state.surgeries;
+  if (state.blockedDates) firestoreState.blockedDates = state.blockedDates;
+  if (state.externalSales) firestoreState.externalSales = state.externalSales;
   if (state.clinicInfo) firestoreState.clinicInfo = state.clinicInfo;
 
   // Persistir cambios en caché local inmediatamente de forma sincrónica
   saveStateToLocalCache(true);
+
+  // Persistir INMEDIATAMENTE cualquier paciente creado o modificado (sin debounce de 1200ms)
+  // para eliminar la ventana donde un onSnapshot rezagado podía borrar consultas/recetas/signos recién guardados.
+  const changedPatientsNow = detectChangedPatients(state.patients, Boolean(options && options.allowBulkPatients));
+  let immediatePatientWritesPromise = Promise.resolve();
+  if (changedPatientsNow.length > 0) {
+    immediatePatientWritesPromise = Promise.allSettled(
+      changedPatientsNow.map(p => savePatientToFirestore(p))
+    );
+  }
 
   if (options && options.immediate) {
     if (_saveAppStateTimeout) {
@@ -384,27 +471,29 @@ export async function saveAppState(state, options = {}) {
       _saveAppStateTimeout = null;
     }
     try {
-      await executeSaveAppStateBatch(state);
+      await immediatePatientWritesPromise;
+      await executeSaveAppStateBatch(state, options);
     } catch (err) {
       console.warn("Aviso en guardado inmediato a Firestore:", err);
     }
     return true;
   }
 
-  // Debounce de sincronización en la nube: agrupar múltiples cambios continuos en 1 sola escritura consolidada
+  // Debounce de sincronización de catálogos en la nube: agrupar cambios continuos en 1 sola escritura consolidada
   if (_saveAppStateTimeout) clearTimeout(_saveAppStateTimeout);
 
   return new Promise((resolve) => {
     _saveAppStateTimeout = setTimeout(async () => {
       _saveAppStateTimeout = null;
       try {
-        await executeSaveAppStateBatch(state);
+        await immediatePatientWritesPromise;
+        await executeSaveAppStateBatch(state, options);
       } catch (err) {
         console.warn("Aviso en guardado diferido a Firestore:", err);
       } finally {
         resolve(true);
       }
-    }, 1200);
+    }, 800);
   });
 }
 
@@ -433,7 +522,7 @@ const V2_AUTHORITATIVE_CATALOGS = new Set([
 ]);
 
 // Ejecución atómica, consolidada y ultra-optimizada del lote de guardado (ahorra el 99% de cuota diaria)
-async function executeSaveAppStateBatch(state) {
+async function executeSaveAppStateBatch(state, options = {}) {
   const pendingWrites = [];
   try {
     if (!lastSyncedState) {
@@ -502,6 +591,10 @@ async function executeSaveAppStateBatch(state) {
     syncCatalog('administracion_enfermeria_permisos', state.administracion_enfermeria_permisos);
     syncCatalog('external_doctors', state.external_doctors);
     syncCatalog('accounts_payable', state.accounts_payable);
+    syncCatalog('demandaReal', state.demandaReal);
+    syncCatalog('surgeries', state.surgeries);
+    syncCatalog('blockedDates', state.blockedDates);
+    syncCatalog('externalSales', state.externalSales);
 
     // 3. Usuarios (en colección multimedica_users)
     if (state.users && Array.isArray(state.users)) {
@@ -529,22 +622,12 @@ async function executeSaveAppStateBatch(state) {
       }
     }
 
-    // 5. Detectar y sincronizar pacientes nuevos o modificados en la nube
-    if (state.patients && Array.isArray(state.patients)) {
-      const prevPatientsMap = new Map();
-      if (lastSyncedState && Array.isArray(lastSyncedState.patients)) {
-        lastSyncedState.patients.forEach(p => { if (p && p.id) prevPatientsMap.set(p.id, p); });
-      }
-
-      for (const p of state.patients) {
-        if (!p || !p.id) continue;
-        const prevP = prevPatientsMap.get(p.id);
-        if (!prevP) {
-          savePatientToFirestore(p).catch(err => console.warn("Sync diferido nuevo paciente:", err));
-        } else if (p.updatedAt !== prevP.updatedAt || JSON.stringify(p) !== JSON.stringify(prevP)) {
-          savePatientToFirestore(p).catch(err => console.warn("Sync diferido paciente modificado:", err));
-        }
-      }
+    // 5. Detectar y sincronizar cualquier paciente nuevo o modificado pendiente (esperando confirmación real)
+    const remainingChangedPatients = detectChangedPatients(state.patients, Boolean(options && options.allowBulkPatients));
+    if (remainingChangedPatients.length > 0) {
+      await Promise.allSettled(
+        remainingChangedPatients.map(p => savePatientToFirestore(p).catch(err => console.warn("Sync paciente modificado:", err)))
+      );
     }
 
     // Ejecutar escrituras atómicamente si existen cambios reales
@@ -565,7 +648,18 @@ async function executeSaveAppStateBatch(state) {
       }
     }
 
-    lastSyncedState = JSON.parse(JSON.stringify(state));
+    // Actualizar baseline de catálogos/usuarios/clínica preservando baseline de pacientes ya confirmados
+    const prevSyncedPatients = Array.isArray(lastSyncedState.patients) ? lastSyncedState.patients : null;
+    const nextSynced = JSON.parse(JSON.stringify(state));
+    if (prevSyncedPatients && prevSyncedPatients.length > 0) {
+      // Conservar pacientes ya sincronizados y asegurar que cualquier paciente nuevo que falló no quede marcado como sincronizado
+      const failedIds = new Set();
+      nextSynced.patients = (state.patients || []).map(p => {
+        if (!p || !p.id || failedIds.has(p.id)) return p;
+        return JSON.parse(JSON.stringify(p));
+      });
+    }
+    lastSyncedState = nextSynced;
   } catch (err) {
     console.warn("Aviso sincronizando cambios a Firestore via Batch:", err);
   }

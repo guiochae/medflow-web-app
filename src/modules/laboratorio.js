@@ -1092,10 +1092,16 @@ function renderLabBuilder(patient, doctors) {
               const pObj = stateObj.patients.find(p => p.id === patient.id);
               if (pObj) {
                 pObj.localLabs = (pObj.localLabs || []).filter(item => item.id !== study.id);
-                await saveAppState(stateObj);
-                alert("🗑️ Orden de laboratorio eliminada correctamente.");
-                patient.localLabs = pObj.localLabs;
-                renderLocalProcessList();
+                pObj.updatedAt = new Date().toISOString();
+                try {
+                  await savePatientToFirestore(pObj, { throwOnError: true });
+                  await saveAppState(stateObj);
+                  alert("🗑️ Orden de laboratorio eliminada permanentemente.");
+                  patient.localLabs = pObj.localLabs;
+                  renderLocalProcessList();
+                } catch (err) {
+                  alert(`❌ No se pudo eliminar la orden de laboratorio: ${err.message || err}`);
+                }
               }
             }
           });
@@ -1326,6 +1332,8 @@ function renderLabBuilder(patient, doctors) {
 
         pObj.localLabs.unshift(newLocalLabOrder);
         try { syncPatientBilling(pObj, stateObj); } catch(e){}
+        pObj.updatedAt = new Date().toISOString();
+        savePatientToFirestore(pObj).catch(err => console.warn('[Laboratorio] Error guardando orden local:', err));
         saveAppState(stateObj);
         patient.localLabs = pObj.localLabs;
         
@@ -1453,7 +1461,7 @@ function renderLabBuilder(patient, doctors) {
     showOrderPreviewModal(patient, tempOrder);
   });
 
-  btnSaveExternal.addEventListener('click', () => {
+  btnSaveExternal.addEventListener('click', async () => {
     const doctorId = docSelect.value;
     if (!doctorId) {
       alert("Debe seleccionar el médico solicitante.");
@@ -1482,7 +1490,14 @@ function renderLabBuilder(patient, doctors) {
     if (!patientObj.studyOrders) patientObj.studyOrders = [];
     patientObj.studyOrders.unshift(newOrder);
     try { syncPatientBilling(patientObj, stateObj); } catch(e){}
-    saveAppState(stateObj);
+    patientObj.updatedAt = new Date().toISOString();
+    try {
+      await savePatientToFirestore(patientObj, { throwOnError: true });
+      await saveAppState(stateObj);
+    } catch (err) {
+      alert(`❌ No se pudo guardar la orden externa de laboratorio: ${err.message || err}`);
+      return;
+    }
 
     showOrderPreviewModal(patientObj, newOrder);
 
@@ -2549,7 +2564,8 @@ export function openResultsModal(study, customPatient, onSaveCallback) {
       }
 
       // Guardar de inmediato paciente en Firestore y sincronizar estado global
-      await savePatientToFirestore(pObj);
+      pObj.updatedAt = new Date().toISOString();
+      await savePatientToFirestore(pObj, { throwOnError: true });
       await saveAppState(stateObj);
 
       alert(`✅ ¡Resultados escaneados guardados exitosamente!\n\nLa orden #${study.id} se ha marcado como COMPLETADA.\nLos resultados ya están disponibles en el expediente del paciente, facturación e historial clínico, y se notificó al médico asignado (${doctorName}).`);

@@ -411,14 +411,24 @@ function showNewPatientForm() {
     stateObj.patients.unshift(newPatient);
     sortPatientsByNewestFirst(stateObj.patients);
 
-    // 2. Transición instantánea de la interfaz (0 segundos de espera, sin congelamiento)
+    // 2. Confirmar guardado permanente del nuevo paciente en Firestore antes de cerrar el formulario
+    try {
+      await savePatientToFirestore(newPatient, { throwOnError: true });
+      await saveAppState(stateObj);
+    } catch (err) {
+      console.error('[Preconsulta] Error guardando nuevo paciente en Firestore:', err);
+      alert(`❌ No se pudo guardar el nuevo paciente en la base de datos: ${err.message || err}`);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Guardar Paciente';
+      }
+      return;
+    }
+
+    // 3. Actualizar interfaz tras confirmación en nube
     setActivePatientId(newId);
     renderPatientList();
     renderPatientDetails();
-
-    // 3. Sincronizar en segundo plano en Firestore sin bloquear la interfaz
-    savePatientToFirestore(newPatient).catch(err => console.warn("Error en segundo plano guardando paciente:", err));
-    saveAppState(stateObj).catch(err => console.warn("Error en segundo plano guardando estado:", err));
 
     // 4. Enviar notificación al médico asignado de forma asíncrona a través de WhatsApp local
     const doctorPhone = (docObj && (docObj.phone || docObj.telefono || docObj.whatsapp_number)) || '';
@@ -622,13 +632,23 @@ function showEditPatientForm(patient) {
     pObj.updatedAt = new Date().toISOString();
     sortPatientsByNewestFirst(stateObj.patients);
 
-    // 1. Transición instantánea de la interfaz (0 segundos)
+    // 1. Confirmar escritura en Firestore antes de cerrar el formulario
+    try {
+      await savePatientToFirestore(pObj, { throwOnError: true });
+      await saveAppState(stateObj);
+    } catch (err) {
+      console.error('[Preconsulta] Error guardando edición de paciente:', err);
+      alert(`❌ No se pudieron guardar los cambios del paciente en la base de datos: ${err.message || err}`);
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Guardar Cambios';
+      }
+      return;
+    }
+
+    // 2. Actualizar interfaz tras confirmación
     renderPatientList();
     renderPatientDetails();
-
-    // 2. Sincronizar en segundo plano de forma no bloqueante
-    savePatientToFirestore(pObj).catch(err => console.warn("Error en segundo plano guardando paciente:", err));
-    saveAppState(stateObj).catch(err => console.warn("Error en segundo plano guardando estado:", err));
 
     // 3. Si se asignó o modificó el médico asignado, enviar notificación automática por WhatsApp
     if (assignedDoctorId && assignedDoctorId !== prevDoctorId) {
@@ -1164,7 +1184,7 @@ function renderPatientDetails() {
   }
 
   // Bind Vitals Form Submit
-  document.getElementById('vitals-form').addEventListener('submit', (e) => {
+  document.getElementById('vitals-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const temp = parseFloat(document.getElementById('v-temp').value);
     const sys = parseInt(document.getElementById('v-bp-sys').value);
@@ -1215,8 +1235,16 @@ function renderPatientDetails() {
     patient.priority = priorityVal;
     patient.triagePriority = priorityVal;
 
+    patientObj.vitalSigns = patientObj.vitalSigns || [];
     patientObj.vitalSigns.unshift(newVitals); // Agregar al inicio
-    saveAppState(stateObj);
+    patientObj.updatedAt = new Date().toISOString();
+    try {
+      await savePatientToFirestore(patientObj, { throwOnError: true });
+      await saveAppState(stateObj);
+    } catch (err) {
+      alert(`❌ No se pudieron guardar los signos vitales en la base de datos: ${err.message || err}`);
+      return;
+    }
 
     // Enviar notificación al médico tratante vía WhatsApp con la prioridad de atención y signos vitales
     const assignedDoctorName = patientObj.assignedDoctorName || 'Dr. Carlos Mendoza';
@@ -1250,7 +1278,7 @@ function renderPatientDetails() {
   });
 
   // Bind Appointment Form Submit
-  document.getElementById('appointment-form').addEventListener('submit', (e) => {
+  document.getElementById('appointment-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const date = document.getElementById('app-date').value;
     const time = document.getElementById('app-time').value;
@@ -1276,8 +1304,16 @@ function renderPatientDetails() {
       patient.reasonForConsultation = notes.trim();
     }
     // Ordenar citas por fecha
+    patientObj.appointments = patientObj.appointments || [];
     patientObj.appointments.sort((a,b) => new Date(a.date+'T'+a.time) - new Date(b.date+'T'+b.time));
-    saveAppState(stateObj);
+    patientObj.updatedAt = new Date().toISOString();
+    try {
+      await savePatientToFirestore(patientObj, { throwOnError: true });
+      await saveAppState(stateObj);
+    } catch (err) {
+      alert(`❌ No se pudo guardar la cita en la base de datos: ${err.message || err}`);
+      return;
+    }
     
     document.getElementById('appointment-form').reset();
     document.getElementById('app-time').value = '';
@@ -1342,6 +1378,8 @@ function renderPatientDetails() {
       if (patientObj) {
         if (!Array.isArray(patientObj.labHistory)) patientObj.labHistory = [];
         patientObj.labHistory.unshift(newLab);
+        patientObj.updatedAt = new Date().toISOString();
+        await savePatientToFirestore(patientObj, { throwOnError: true });
         await saveAppState(stateObj);
       }
 
@@ -1446,6 +1484,8 @@ function renderPatientDetails() {
       if (patientObj) {
         if (!Array.isArray(patientObj.imagingHistory)) patientObj.imagingHistory = [];
         patientObj.imagingHistory.unshift(newImg);
+        patientObj.updatedAt = new Date().toISOString();
+        await savePatientToFirestore(patientObj, { throwOnError: true });
         await saveAppState(stateObj);
       }
 
@@ -3232,7 +3272,7 @@ function initScheduleManager(patient) {
       }
 
       stateObj.blockedDates.push({ date: bDate, reason: bReason });
-      saveAppState(stateObj);
+      saveAppState(stateObj, { immediate: true });
 
       newForm.reset();
       updateBlockedDaysList();
@@ -3288,7 +3328,7 @@ function updateBlockedDaysList() {
       const stateObj = getAppState();
       const removedDate = stateObj.blockedDates[idx].date;
       stateObj.blockedDates.splice(idx, 1);
-      saveAppState(stateObj);
+      saveAppState(stateObj, { immediate: true });
       updateBlockedDaysList();
 
       // Refrescar selector de turnos
@@ -3625,10 +3665,15 @@ function renderBilling(patient) {
 
         billObj.details[itemIdx].amount = newPrice;
         billObj.total = billObj.details.reduce((sum, item) => sum + (parseFloat(item.amount) || 0), 0);
-
-        await saveAppState(stateToSave);
-        alert(`✅ Precio asignado (Q${newPrice.toFixed(2)}) y cuenta consolidada.\nTotal de la cuenta: Q${billObj.total.toFixed(2)}.`);
-        renderBilling(pObj);
+        pObj.updatedAt = new Date().toISOString();
+        try {
+          await savePatientToFirestore(pObj, { throwOnError: true });
+          await saveAppState(stateToSave);
+          alert(`✅ Precio asignado (Q${newPrice.toFixed(2)}) y cuenta consolidada.\nTotal de la cuenta: Q${billObj.total.toFixed(2)}.`);
+          renderBilling(pObj);
+        } catch (err) {
+          alert(`❌ No se pudo guardar el precio en la base de datos: ${err.message || err}`);
+        }
       });
     });
 
@@ -3663,15 +3708,20 @@ function renderBilling(patient) {
           description: servName.trim(),
           amount: 0 // Se registra sin precio para que luego se le coloque
         });
-
-        await saveAppState(stateToSave);
-        renderBilling(pObj);
+        pObj.updatedAt = new Date().toISOString();
+        try {
+          await savePatientToFirestore(pObj, { throwOnError: true });
+          await saveAppState(stateToSave);
+          renderBilling(pObj);
+        } catch (err) {
+          alert(`❌ No se pudo agregar el servicio en la base de datos: ${err.message || err}`);
+        }
       });
     });
 
     // Bind delete item from billing / recipe events
     row.querySelectorAll('.btn-delete-bill-item').forEach(btn => {
-      btn.addEventListener('click', (e) => {
+      btn.addEventListener('click', async (e) => {
         e.preventDefault();
         const bId = btn.getAttribute('data-bill-id');
         const itemDesc = btn.getAttribute('data-desc');
@@ -3764,9 +3814,15 @@ function renderBilling(patient) {
           }
         }
 
-        saveAppState(stateToSave);
-        alert(isEntirelyDeleted ? "¡Cobro eliminado completamente!" : "¡Cobro actualizado correctamente!");
-        renderBilling(pObj);
+        pObj.updatedAt = new Date().toISOString();
+        try {
+          await savePatientToFirestore(pObj, { throwOnError: true });
+          await saveAppState(stateToSave);
+          alert(isEntirelyDeleted ? "¡Cobro eliminado completamente!" : "¡Cobro actualizado correctamente!");
+          renderBilling(pObj);
+        } catch (err) {
+          alert(`❌ Error al actualizar cobro en la base de datos: ${err.message || err}`);
+        }
       });
     });
 

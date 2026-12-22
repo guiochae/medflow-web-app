@@ -55,12 +55,13 @@ export function reconcileAndRecoverConsultations(state) {
 
   state.patients.forEach(patient => {
     if (!patient) return;
-    patient.consultations = Array.isArray(patient.consultations) ? patient.consultations : [];
-    patient.billingHistory = Array.isArray(patient.billingHistory) ? patient.billingHistory : [];
-    patient.prescriptions = Array.isArray(patient.prescriptions) ? patient.prescriptions : [];
+    const consultations = Array.isArray(patient.consultations) ? patient.consultations : [];
+    const billingHistory = Array.isArray(patient.billingHistory) ? patient.billingHistory : [];
+    const prescriptions = Array.isArray(patient.prescriptions) ? patient.prescriptions : [];
+    if (billingHistory.length === 0 && prescriptions.length === 0) return;
 
     // 1. Recuperar consultas a partir de patient.billingHistory
-    patient.billingHistory.forEach(bill => {
+    billingHistory.forEach(bill => {
       if (!bill) return;
       const concept = String(bill.concept || '');
       const details = Array.isArray(bill.details) ? bill.details : [];
@@ -85,7 +86,7 @@ export function reconcileAndRecoverConsultations(state) {
         }
 
         const billDateStr = (bill.date || '').substring(0, 10);
-        const alreadyExists = patient.consultations.some(c => {
+        const alreadyExists = consultations.some(c => {
           const cDateStr = (c.date || '').substring(0, 10);
           const cId = String(c.id || '');
           const bId = String(bill.id || '');
@@ -134,7 +135,7 @@ export function reconcileAndRecoverConsultations(state) {
           });
 
           // Cruzar con recetas del mismo día para enriquecer tratamientos
-          const matchingRx = patient.prescriptions.find(rx => {
+          const matchingRx = prescriptions.find(rx => {
             const rxDateStr = (rx.date || '').substring(0, 10);
             return rxDateStr === billDateStr;
           });
@@ -175,6 +176,7 @@ export function reconcileAndRecoverConsultations(state) {
             recovered: true
           };
 
+          if (!Array.isArray(patient.consultations)) patient.consultations = consultations;
           patient.consultations.unshift(reconstructedConsultation);
           hasRecoveries = true;
           console.log(`[Reconciliación] Se recuperó consulta médica para paciente ${patient.name} (${patient.id}) a partir de factura ${bill.id}`);
@@ -183,10 +185,10 @@ export function reconcileAndRecoverConsultations(state) {
     });
 
     // 2. Recuperar consultas a partir de patient.prescriptions si no hay consulta registrada en ese día
-    patient.prescriptions.forEach(rx => {
+    prescriptions.forEach(rx => {
       if (!rx) return;
       const rxDateStr = (rx.date || '').substring(0, 10);
-      const alreadyHasConsultation = patient.consultations.some(c => {
+      const alreadyHasConsultation = consultations.some(c => {
         const cDateStr = (c.date || '').substring(0, 10);
         return cDateStr === rxDateStr;
       });
@@ -211,6 +213,7 @@ export function reconcileAndRecoverConsultations(state) {
           gyoData: null,
           recovered: true
         };
+        if (!Array.isArray(patient.consultations)) patient.consultations = consultations;
         patient.consultations.unshift(reconstructedFromRx);
         hasRecoveries = true;
         console.log(`[Reconciliación] Se recuperó consulta médica para paciente ${patient.name} (${patient.id}) a partir de receta ${rx.id}`);
@@ -789,11 +792,17 @@ function renderConsultationHistory(patient) {
               activeEditingConsultationId = null;
             }
             pObj.consultations = (pObj.consultations || []).filter(item => item.id !== c.id);
-            await saveAppState(stateObj);
-            alert("🗑️ Consulta eliminada correctamente.");
-            patient.consultations = pObj.consultations;
-            renderConsultationHistory(patient);
-            renderConsultationForm(patient, stateObj.users.filter(u => String(u.role || '').toLowerCase().startsWith('medico')));
+            pObj.updatedAt = new Date().toISOString();
+            try {
+              await savePatientToFirestore(pObj, { throwOnError: true });
+              await saveAppState(stateObj);
+              alert("🗑️ Consulta eliminada permanentemente.");
+              patient.consultations = pObj.consultations;
+              renderConsultationHistory(pObj);
+              renderConsultationForm(pObj, stateObj.users.filter(u => String(u.role || '').toLowerCase().startsWith('medico')));
+            } catch (err) {
+              alert(`❌ No se pudo eliminar la consulta en la base de datos: ${err.message || err}`);
+            }
           }
         }
       });
@@ -1135,15 +1144,21 @@ ${(() => {
             };
           }
 
-          await saveAppState(stateObj);
-          alert("💾 Cambios grabados correctamente en la consulta.");
-          modal.style.display = 'none';
+          pObj.updatedAt = new Date().toISOString();
+          try {
+            await savePatientToFirestore(pObj, { throwOnError: true });
+            await saveAppState(stateObj);
+            alert("💾 Cambios grabados permanentemente en la consulta.");
+            modal.style.display = 'none';
 
-          patient.consultations = pObj.consultations;
-          if (typeof onSaveCallback === 'function') {
-            onSaveCallback(pObj);
-          } else {
-            renderConsultationHistory(patient);
+            patient.consultations = pObj.consultations;
+            if (typeof onSaveCallback === 'function') {
+              onSaveCallback(pObj);
+            } else {
+              renderConsultationHistory(pObj);
+            }
+          } catch (err) {
+            alert(`❌ No se pudieron guardar los cambios en la consulta: ${err.message || err}`);
           }
         }
       }
@@ -2558,6 +2573,8 @@ function renderConsultationForm(patient, doctors) {
           treatment: `Egreso RN: ${activePartogram.newborn.indicaciones || 'n/a'}`
         };
         pObjUpdated.consultations.unshift(birthConsultation);
+        pObjUpdated.updatedAt = new Date().toISOString();
+        savePatientToFirestore(pObjUpdated).catch(err => console.warn("Error guardando parto en Firestore:", err));
         saveAppState(stateObjUpdated);
         
         alert("El parto ha sido registrado e incorporado al historial de consultas de la paciente.");
@@ -2800,9 +2817,9 @@ function renderConsultationForm(patient, doctors) {
           }
 
           patientObj.updatedAt = new Date().toISOString();
-          savePatientToFirestore(patientObj).catch(err => console.warn("Error guardando paciente en consulta:", err));
+          await savePatientToFirestore(patientObj, { throwOnError: true });
           await saveAppState(stateObj);
-          alert("✅ Consulta médica actualizada exitosamente.");
+          alert("✅ Consulta médica actualizada y confirmada en la base de datos.");
 
           activeEditingConsultationId = null;
           patient.consultations = patientObj.consultations;
@@ -2927,6 +2944,7 @@ function renderConsultationForm(patient, doctors) {
 
           const newRecipe = {
             id: 'r-' + Date.now(),
+            consultationId: newConsultation.id,
             date: new Date().toISOString(),
             doctorName: doctorObj ? doctorObj.name : doctor,
             doctorLicense: doctorObj ? (doctorObj.license || 'N/A') : 'N/A',
@@ -2946,10 +2964,10 @@ function renderConsultationForm(patient, doctors) {
         }
 
         patientObj.updatedAt = new Date().toISOString();
-        savePatientToFirestore(patientObj).catch(err => console.warn("Error guardando paciente en consulta:", err));
+        await savePatientToFirestore(patientObj, { throwOnError: true });
         await saveAppState(stateObj);
 
-        alert("✅ Consulta registrada exitosamente. Se ha guardado en el expediente clínico y se ha generado el comprobante de cobro en Facturación de Preconsulta.");
+        alert("✅ Consulta registrada y guardada permanentemente en la base de datos. Se generó el comprobante de cobro en Facturación de Preconsulta.");
 
         // Redirección diferida a recetario si fue solicitada mediante el botón "Emitir Receta"
         if (shouldRedirectToPrescriptionOnSave) {

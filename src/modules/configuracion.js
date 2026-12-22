@@ -2863,15 +2863,15 @@ function renderImportModal() {
 
 function importDatabaseJSON(file, callback) {
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     try {
       const data = JSON.parse(e.target.result);
       if (!data || typeof data !== 'object') {
         alert("El archivo JSON no contiene una estructura de datos válida.");
         return;
       }
-      saveAppState(data);
-      alert("¡Base de Datos importada con éxito desde JSON!");
+      await saveAppState(data, { immediate: true, allowBulkPatients: true });
+      alert("¡Base de Datos importada y guardada con éxito desde JSON!");
       if (callback) callback();
       window.location.reload();
     } catch (err) {
@@ -2887,7 +2887,7 @@ function importDatabaseExcel(file, callback) {
     return;
   }
   const reader = new FileReader();
-  reader.onload = (e) => {
+  reader.onload = async (e) => {
     try {
       const data = new Uint8Array(e.target.result);
       const workbook = XLSX.read(data, { type: 'array' });
@@ -2975,8 +2975,8 @@ function importDatabaseExcel(file, callback) {
         }
       }
 
-      saveAppState(currentState);
-      alert("¡Base de datos importada correctamente desde el archivo Excel!");
+      await saveAppState(currentState, { immediate: true, allowBulkPatients: true });
+      alert("¡Base de datos importada y guardada correctamente desde el archivo Excel!");
       if (callback) callback();
       window.location.reload();
     } catch (err) {

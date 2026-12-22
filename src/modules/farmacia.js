@@ -3,6 +3,7 @@
 // Norma y Procedimientos de Almacén y Farmacia: HMM-MAN-ALM-05 (Versión 5.0)
 
 import { getAppState, saveAppState, saveCatalogDirectly, hashPassword, isAdminUser } from '../main.js';
+import { savePatientToFirestore } from '../firebase.js';
 import { getMedicationSalesPresentations, formatHierarchicalStock, getMedicationBaseUnit, normalizeUnitName } from './configuracion.js';
 export { getMedicationSalesPresentations, formatHierarchicalStock, getMedicationBaseUnit, normalizeUnitName };
 import logoUrl from '../assets/logo.jpg';
@@ -1511,8 +1512,10 @@ function dispenseRecipe(patientId, recipeId) {
   recipeObj.dispenseDate = new Date().toISOString();
   recipeObj.inventoryDeducted = true;
   recipeObj.kardexDeductions = batchRecords;
+  patientObj.updatedAt = new Date().toISOString();
 
-  saveAppState(state);
+  savePatientToFirestore(patientObj).catch(err => console.warn('[Farmacia] Error guardando despacho de receta:', err));
+  saveAppState(state, { immediate: true });
   alert("🎉 Receta despachada exitosamente con rotación estricta PEPS (FIFO). Existencias del Kardex actualizadas.");
   refreshActiveTab();
 }
@@ -2937,7 +2940,7 @@ function finalizeExternalSale() {
 
   appState.externalSales = appState.externalSales || [];
   appState.externalSales.unshift(newSale);
-  saveAppState(appState);
+  saveAppState(appState, { immediate: true });
   saveCatalogDirectly('medications', appState.medications);
 
   printSalesVoucher(newSale);

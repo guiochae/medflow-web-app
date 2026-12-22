@@ -6,7 +6,7 @@ import { renderRrhhReportes } from './attendanceReports.js';
 import { renderReportesTab } from './reportesAdmin.js';
 import { renderRrhhEnfermeria, syncEmployeeWithNursingRosters, isActiveRosterNurse } from './enfermeriaDepartment.js';
 import { detectSingleFaceAndDescriptor, captureCompressedFaceThumbnail, loadFaceModels } from '../utils/faceAttendance.js';
-import { db, saveStateToLocalCache } from '../firebase.js';
+import { db, saveStateToLocalCache, savePatientToFirestore } from '../firebase.js';
 import { doc, setDoc, deleteDoc } from 'firebase/firestore';
 import * as XLSX from 'xlsx';
 import logoUrl from '../assets/logo.jpg';
@@ -696,10 +696,11 @@ function loadPatientBillingDetails(patient, state) {
   const btnSaveDraft = document.getElementById('caja-btn-save-draft');
   if (btnSaveDraft) {
     btnSaveDraft.addEventListener('click', async () => {
-      const patientObj = state.patients.find(p => p.id === patient.id);
+      const liveState = getAppState();
+      const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
       if (!patientObj) return;
 
-      const primaryBill = patientObj.billingHistory.find(b => b.id === pendingBills[0].id);
+      const primaryBill = (patientObj.billingHistory || []).find(b => b.id === pendingBills[0].id);
       if (!primaryBill) return;
 
       // Consolidar todos los cargos en la cuenta principal con los precios colocados
@@ -717,7 +718,7 @@ function loadPatientBillingDetails(patient, state) {
       // Liquidar facturas secundarias si habían varias pendientes para unificarlas todas en la principal
       pendingBills.forEach(b => {
         if (b.id !== primaryBill.id) {
-          const other = patientObj.billingHistory.find(x => x.id === b.id);
+          const other = (patientObj.billingHistory || []).find(x => x.id === b.id);
           if (other) {
             other.status = 'Pagado';
             other.details = [];
@@ -727,9 +728,15 @@ function loadPatientBillingDetails(patient, state) {
         }
       });
 
-      await saveAppState(state);
-      alert(`✅ ¡Cuenta consolidada con éxito!\n\nSe han fijado los precios para los ${primaryBill.details.length} servicios de ${patient.name}.\nTotal actual de la cuenta: Q${grandTotal.toFixed(2)}.`);
-      loadPatientBillingDetails(patientObj, state);
+      patientObj.updatedAt = new Date().toISOString();
+      try {
+        await savePatientToFirestore(patientObj, { throwOnError: true });
+        await saveAppState(liveState, { immediate: true });
+        alert(`✅ ¡Cuenta consolidada con éxito!\n\nSe han fijado los precios para los ${primaryBill.details.length} servicios de ${patient.name}.\nTotal actual de la cuenta: Q${grandTotal.toFixed(2)}.`);
+        loadPatientBillingDetails(patientObj, liveState);
+      } catch (err) {
+        alert(`❌ Error al guardar la consolidación de cuenta: ${err.message || err}`);
+      }
     });
   }
 
@@ -748,7 +755,7 @@ function loadPatientBillingDetails(patient, state) {
   });
 
   // Bind Submit Procesar Cobro
-  document.getElementById('caja-pay-patient-form').addEventListener('submit', (e) => {
+  document.getElementById('caja-pay-patient-form').addEventListener('submit', async (e) => {
     e.preventDefault();
 
     if (tempBillItems.length === 0) {
@@ -767,8 +774,17 @@ function loadPatientBillingDetails(patient, state) {
     const nit = document.getElementById('caja-nit').value;
     const billName = document.getElementById('caja-factura-nombre').value;
 
-    const patientObj = state.patients.find(p => p.id === patient.id);
-    const primaryBill = patientObj.billingHistory.find(b => b.id === pendingBills[0].id);
+    const liveState = getAppState();
+    const patientObj = (liveState.patients || []).find(p => p && p.id === patient.id);
+    if (!patientObj) {
+      alert("❌ No se encontró el paciente en la base de datos.");
+      return;
+    }
+    const primaryBill = (patientObj.billingHistory || []).find(b => b.id === pendingBills[0].id);
+    if (!primaryBill) {
+      alert("❌ No se encontró la cuenta pendiente.");
+      return;
+    }
 
     // 1. Guardar cambios consolidados en la primera factura del paciente
     primaryBill.details = tempBillItems.map(i => ({
@@ -902,10 +918,18 @@ function loadPatientBillingDetails(patient, state) {
       journalEntry.details.push({ account: 'Acreedores Varios', type: 'Haber', amount: doctorsTotal });
     }
 
-    state.administracion_contabilidad = state.administracion_contabilidad || [];
-    state.administracion_contabilidad.unshift(journalEntry);
+    liveState.administracion_contabilidad = liveState.administracion_contabilidad || [];
+    liveState.administracion_contabilidad.unshift(journalEntry);
+    liveState.accounts_payable = liveState.accounts_payable || state.accounts_payable || [];
+    patientObj.updatedAt = new Date().toISOString();
 
-    saveAppState(state);
+    try {
+      await savePatientToFirestore(patientObj, { throwOnError: true });
+      await saveAppState(liveState, { immediate: true });
+    } catch (err) {
+      alert(`❌ Error al guardar el cobro en la base de datos: ${err.message || err}`);
+      return;
+    }
 
     alert(`✅ Cobro unificado de ${pendingBills.length} cuentas procesado con éxito.
 - Factura FEL Hospitalaria emitida: ${primaryBill.invoiceNumber} por Q${hospitalTotal.toFixed(2)}.

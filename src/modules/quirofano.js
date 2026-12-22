@@ -731,8 +731,10 @@ export function renderQuirofano(container) {
         createdAt: new Date().toISOString()
       };
 
-      state.surgeries.unshift(newSurgery);
-      saveAppState(state);
+      const liveState = getAppState();
+      liveState.surgeries = liveState.surgeries || [];
+      liveState.surgeries.unshift(newSurgery);
+      saveAppState(liveState, { immediate: true });
       schedModal.style.display = 'none';
       renderQuirofano(container);
     });
@@ -842,40 +844,42 @@ export function renderQuirofano(container) {
   // Guardar Cierre de Cirugía
   const postopForm = document.getElementById('q-postop-form');
   if (postopForm) {
-    postopForm.addEventListener('submit', (e) => {
+    postopForm.addEventListener('submit', async (e) => {
       e.preventDefault();
 
       if (!currentSurgeryObj) return;
 
       const postStatus = document.getElementById('q-post-status').value;
       const totalCost = parseFloat(document.getElementById('q-post-total-cost').value) || 0;
+      const liveState = getAppState();
+      const targetSurgery = (liveState.surgeries || []).find(s => s && s.id === currentSurgeryObj.id) || currentSurgeryObj;
 
       // 1. Guardar detalles en el objeto cirugía
-      currentSurgeryObj.status = 'completed';
-      currentSurgeryObj.postOpStatus = postStatus;
-      currentSurgeryObj.medicalSuppliesUsed = [...activePostOpSupplies];
-      currentSurgeryObj.totalCost = totalCost;
-      currentSurgeryObj.completedAt = new Date().toISOString();
+      targetSurgery.status = 'completed';
+      targetSurgery.postOpStatus = postStatus;
+      targetSurgery.medicalSuppliesUsed = [...activePostOpSupplies];
+      targetSurgery.totalCost = totalCost;
+      targetSurgery.completedAt = new Date().toISOString();
 
       // 2. Sincronizar en el Récord de Facturación del Paciente
-      const patientObj = state.patients.find(p => p.id === currentSurgeryObj.patientId);
+      const patientObj = (liveState.patients || []).find(p => p && p.id === targetSurgery.patientId);
       if (patientObj) {
         patientObj.billingHistory = patientObj.billingHistory || [];
         
         const detailsList = [
-          { description: `Honorarios de Procedimiento Quirúrgico: ${currentSurgeryObj.procedureName}`, amount: totalCost - activePostOpSupplies.reduce((s, i) => s + (i.quantity * i.unitPrice), 0) },
+          { description: `Honorarios de Procedimiento Quirúrgico: ${targetSurgery.procedureName}`, amount: totalCost - activePostOpSupplies.reduce((s, i) => s + (i.quantity * i.unitPrice), 0) },
           ...activePostOpSupplies.map(i => ({ description: `Insumo Quirúrgico: ${i.name} (Cant: ${i.quantity})`, amount: i.quantity * i.unitPrice }))
         ].filter(d => d.amount > 0);
 
         if (detailsList.length === 0 && totalCost > 0) {
-          detailsList.push({ description: `Procedimiento Quirúrgico: ${currentSurgeryObj.procedureName}`, amount: totalCost });
+          detailsList.push({ description: `Procedimiento Quirúrgico: ${targetSurgery.procedureName}`, amount: totalCost });
         }
 
         const billId = 'FAC-SURG-' + Date.now();
         const newBill = {
           id: billId,
           date: new Date().toISOString(),
-          concept: `Servicio Quirúrgico - Sala ${currentSurgeryObj.operatingRoom}`,
+          concept: `Servicio Quirúrgico - Sala ${targetSurgery.operatingRoom}`,
           details: detailsList,
           diagnosis: `Post-Operatorio: ${postStatus}`,
           total: totalCost,
@@ -883,14 +887,20 @@ export function renderQuirofano(container) {
         };
 
         patientObj.billingHistory.unshift(newBill);
-        currentSurgeryObj.billId = billId;
-        currentSurgeryObj.billingSynced = true;
+        patientObj.updatedAt = new Date().toISOString();
+        targetSurgery.billId = billId;
+        targetSurgery.billingSynced = true;
       }
 
-      saveAppState(state);
-      postopModal.style.display = 'none';
-      alert(`Cirugía finalizada con éxito. Se ha generado un cobro pendiente de Q${totalCost.toFixed(2)} para el paciente.`);
-      renderQuirofano(container);
+      try {
+        if (patientObj) await savePatientToFirestore(patientObj, { throwOnError: true });
+        await saveAppState(liveState, { immediate: true });
+        postopModal.style.display = 'none';
+        alert(`✅ Cirugía finalizada y guardada permanentemente. Se ha generado un cobro pendiente de Q${totalCost.toFixed(2)} para el paciente.`);
+        renderQuirofano(container);
+      } catch (err) {
+        alert(`❌ No se pudo guardar el cierre de cirugía: ${err.message || err}`);
+      }
     });
   }
 
@@ -976,12 +986,17 @@ export function renderQuirofano(container) {
         appointments: []
       };
 
-      state.patients.push(newPatient);
-      extModal.style.display = 'none';
-      alert(`Paciente Externo ${name} registrado con éxito.`);
-      renderCandidatos();
-      savePatientToFirestore(newPatient).catch(err => console.warn(err));
-      saveAppState(state).catch(err => console.warn(err));
+      const liveState = getAppState();
+      liveState.patients.unshift(newPatient);
+      try {
+        await savePatientToFirestore(newPatient, { throwOnError: true });
+        await saveAppState(liveState);
+        extModal.style.display = 'none';
+        alert(`✅ Paciente Externo ${name} registrado y guardado permanentemente.`);
+        renderCandidatos();
+      } catch (err) {
+        alert(`❌ No se pudo guardar el paciente externo: ${err.message || err}`);
+      }
     });
   }
 

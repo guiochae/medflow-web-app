@@ -150,6 +150,10 @@ export const firestoreState = {
   administracion_enfermeria_permisos: [],
   external_doctors: [],
   accounts_payable: [],
+  demandaReal: [],
+  surgeries: [],
+  blockedDates: [],
+  externalSales: [],
   clinicInfo: {
     name: "LUGAMED 2.0 - Hospital Privado Multimédica Sayaxché",
     address: "Sayaxché, Petén, Guatemala",
@@ -225,6 +229,10 @@ function loadStateFromLocalCache() {
         if (Array.isArray(parsed.administracion_enfermeria_permisos)) firestoreState.administracion_enfermeria_permisos = parsed.administracion_enfermeria_permisos;
         if (Array.isArray(parsed.external_doctors)) firestoreState.external_doctors = parsed.external_doctors;
         if (Array.isArray(parsed.accounts_payable)) firestoreState.accounts_payable = parsed.accounts_payable;
+        if (Array.isArray(parsed.demandaReal)) firestoreState.demandaReal = parsed.demandaReal;
+        if (Array.isArray(parsed.surgeries)) firestoreState.surgeries = parsed.surgeries;
+        if (Array.isArray(parsed.blockedDates)) firestoreState.blockedDates = parsed.blockedDates;
+        if (Array.isArray(parsed.externalSales)) firestoreState.externalSales = parsed.externalSales;
         if (parsed.clinicInfo) firestoreState.clinicInfo = parsed.clinicInfo;
         
         // Marcar como cargado inicialmente para no bloquear el flujo si Firestore falla
@@ -294,6 +302,10 @@ export function saveStateToLocalCache(immediate = false) {
         administracion_enfermeria_permisos: firestoreState.administracion_enfermeria_permisos,
         external_doctors: firestoreState.external_doctors,
         accounts_payable: firestoreState.accounts_payable,
+        demandaReal: firestoreState.demandaReal,
+        surgeries: firestoreState.surgeries,
+        blockedDates: firestoreState.blockedDates,
+        externalSales: firestoreState.externalSales,
         clinicInfo: firestoreState.clinicInfo
       }));
 
@@ -405,8 +417,31 @@ function broadcastCrossTab(type, data) {
   }
 }
 
+// Registro de escrituras de pacientes en curso para evitar que un onSnapshot rezagado borre cambios recién guardados
+const pendingPatientWrites = new Map(); // patientId -> { data, updatedAt, expiresAt }
+const patientSyncedCallbacks = [];
+
+export function registerPatientSyncedCallback(cb) {
+  if (typeof cb === 'function') {
+    patientSyncedCallbacks.push(cb);
+  }
+}
+
+function notifyPatientSynced(cleanPatient) {
+  patientSyncedCallbacks.forEach(cb => {
+    try { cb(cleanPatient); } catch (e) { console.warn('onPatientSynced callback error:', e); }
+  });
+}
+
+function getUtf8ByteSize(str) {
+  try {
+    if (typeof Blob !== 'undefined') return new Blob([str]).size;
+  } catch (e) {}
+  return str.length * 2;
+}
+
 // Guardar paciente de forma directa, atómica e instantánea en Firestore
-export async function savePatientToFirestore(patient) {
+export async function savePatientToFirestore(patient, options = {}) {
   if (!patient || !patient.id) return false;
 
   // 1. Sanitizar objeto para evitar undefined que cause rechazo en Firestore setDoc
@@ -417,13 +452,30 @@ export async function savePatientToFirestore(patient) {
   }
   cleanPatient.updatedAt = nowIso;
 
-  // 2. Actualizar inmediatamente estado local para disponibilidad instantánea
+  // Validar límite estricto de 1 MiB de Firestore antes de intentar escribir
+  const serialized = JSON.stringify(cleanPatient);
+  const byteSize = getUtf8ByteSize(serialized);
+  if (byteSize > 1020000) {
+    const sizeKB = (byteSize / 1024).toFixed(0);
+    const err = new Error(`El expediente de "${cleanPatient.name || cleanPatient.id}" supera el límite de 1 MB de la base de datos (${sizeKB} KB) debido a archivos adjuntos muy pesados. Elimine o reduzca el tamaño de PDFs/imágenes adjuntas antes de guardar.`);
+    console.error('[Firestore] Documento de paciente excede 1 MiB:', cleanPatient.id, sizeKB + 'KB');
+    if (options && options.throwOnError) throw err;
+    return false;
+  }
+
+  // 2. Proteger en vuelo contra snapshots obsoletos y actualizar estado local inmediatamente
+  pendingPatientWrites.set(cleanPatient.id, {
+    data: cleanPatient,
+    updatedAt: nowIso,
+    expiresAt: Date.now() + 20000
+  });
+
   if (!firestoreState.patients) firestoreState.patients = [];
-  const idx = firestoreState.patients.findIndex(p => p.id === cleanPatient.id);
+  const idx = firestoreState.patients.findIndex(p => p && p.id === cleanPatient.id);
   if (idx >= 0) {
-    firestoreState.patients[idx] = { ...firestoreState.patients[idx], ...cleanPatient };
+    firestoreState.patients[idx] = JSON.parse(JSON.stringify(cleanPatient));
   } else {
-    firestoreState.patients.unshift(cleanPatient);
+    firestoreState.patients.unshift(JSON.parse(JSON.stringify(cleanPatient)));
   }
 
   // Ordenar para que los más nuevos siempre figuren arriba
@@ -435,39 +487,35 @@ export async function savePatientToFirestore(patient) {
   // Transmitir a todas las demás pestañas/ventanas abiertas
   broadcastCrossTab('patient_saved', { patient: cleanPatient });
 
-  // 3. Persistir de forma directa en Firestore con timeout de seguridad para nunca bloquear la UI
+  // 3. Persistir directamente en Firestore esperando confirmación real del servidor (sin timeout falso positivo)
   try {
     const docRef = doc(db, 'multimedica_pacientes', cleanPatient.id);
+    const timeoutMs = (options && options.timeoutMs) || 15000;
     const writeOp = setDoc(docRef, cleanPatient, { merge: true });
+    const timeoutOp = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Tiempo de espera agotado al guardar el expediente en Firestore (verifique su conexión a internet).')), timeoutMs)
+    );
 
-    // También actualizar catálogo de pacientes recientes para redundancia de sincronización instantánea
-    let recentOp = Promise.resolve();
-    try {
-      const recentList = firestoreState.patients.slice(0, 50).map(p => ({
-        id: p.id,
-        name: p.name,
-        dpi: p.dpi,
-        telephone: p.telephone,
-        gender: p.gender,
-        birthdate: p.birthdate,
-        address: p.address,
-        assignedDoctorId: p.assignedDoctorId,
-        assignedDoctorName: p.assignedDoctorName,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
-        currentReason: p.currentReason || p.reasonForConsultation,
-        vitalSigns: Array.isArray(p.vitalSigns) ? p.vitalSigns.slice(0, 2) : []
-      }));
-      const recentDocRef = doc(db, 'multimedica', 'catalog_recent_patients');
-      recentOp = setDoc(recentDocRef, { _collectionType: 'catalog_recent_patients', items: recentList }, { merge: true });
-    } catch (e) {}
+    await Promise.race([writeOp, timeoutOp]);
 
-    const timeoutOp = new Promise((resolve) => setTimeout(() => resolve('timeout'), 2500));
-    await Promise.race([Promise.all([writeOp, recentOp]), timeoutOp]);
-    console.log(`[Firestore] Paciente "${cleanPatient.name}" (${cleanPatient.id}) sincronizado.`);
+    // Mantener protección corta de 4s mientras llega el eco del snapshot confirmado del servidor
+    pendingPatientWrites.set(cleanPatient.id, {
+      data: cleanPatient,
+      updatedAt: nowIso,
+      expiresAt: Date.now() + 4000
+    });
+
+    // Sincronizar baseline en main.js para que saveAppState no reescriba este paciente de nuevo
+    notifyPatientSynced(cleanPatient);
+
+    console.log(`[Firestore] Paciente "${cleanPatient.name}" (${cleanPatient.id}) confirmado en la nube (${(byteSize / 1024).toFixed(1)} KB).`);
     return true;
   } catch (err) {
-    console.warn("[Firestore] Advertencia al guardar paciente directo en la nube:", err);
+    console.error(`[Firestore] Error crítico al guardar paciente "${cleanPatient.name}" (${cleanPatient.id}):`, err);
+    pendingPatientWrites.delete(cleanPatient.id);
+    if (options && options.throwOnError) {
+      throw err;
+    }
     return false;
   }
 }
@@ -601,6 +649,30 @@ export function initRealtimeFirestore(onFirstLoad) {
         }
       } else {
         const loadedPatients = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+        // Proteger cualquier paciente cuya escritura local esté en vuelo contra snapshots rezagados
+        if (pendingPatientWrites.size > 0) {
+          const nowTs = Date.now();
+          for (const [pId, pending] of pendingPatientWrites.entries()) {
+            if (nowTs > pending.expiresAt) {
+              pendingPatientWrites.delete(pId);
+              continue;
+            }
+            const snapIdx = loadedPatients.findIndex(p => p && p.id === pId);
+            if (snapIdx >= 0) {
+              const snapUpd = String(loadedPatients[snapIdx].updatedAt || '');
+              if (snapUpd && snapUpd >= pending.updatedAt) {
+                // El servidor ya confirmó nuestra escritura (o una más reciente)
+                pendingPatientWrites.delete(pId);
+              } else {
+                // Snapshot rezagado: conservar versión local en vuelo
+                loadedPatients[snapIdx] = JSON.parse(JSON.stringify(pending.data));
+              }
+            } else {
+              // Paciente recién creado cuya escritura sigue en vuelo
+              loadedPatients.unshift(JSON.parse(JSON.stringify(pending.data)));
+            }
+          }
+        }
         sortPatientsByNewestFirst(loadedPatients);
         firestoreState.patients = loadedPatients;
       }
@@ -665,6 +737,10 @@ export function initRealtimeFirestore(onFirstLoad) {
       const enfermeriaPermisos = [];
       const doctors = [];
       const payables = [];
+      const demandaRealList = [];
+      const surgeriesList = [];
+      const blockedDatesList = [];
+      const externalSalesList = [];
       let clinic = null;
 
       // Procesar primero los documentos consolidados 'catalog_*_v2', luego 'catalog_*', para asegurar autoridad absoluta
@@ -698,9 +774,9 @@ export function initRealtimeFirestore(onFirstLoad) {
       sortedDocs.forEach(docSnap => {
         const dId = docSnap.id;
         const dData = docSnap.data();
-        if (dId === 'state' || !dData._collectionType) return; // Ignorar el estado de Multimedica original
+        if (dId === 'state' || (!dData._collectionType && !dId.startsWith('catalog_'))) return; // Ignorar el estado de Multimedica original
 
-        const type = dData._collectionType;
+        const type = dData._collectionType || dId;
 
         if (dId === 'catalog_medications_v2') {
           hasCatalogMedicationsV2 = true;
@@ -874,18 +950,24 @@ export function initRealtimeFirestore(onFirstLoad) {
           payables.push(...(dData.items || []));
           return;
         }
-        if (dId === 'catalog_recent_patients' && Array.isArray(dData.items)) {
-          if (!firestoreState.patients) firestoreState.patients = [];
-          dData.items.forEach(recentP => {
-            if (!recentP || !recentP.id) return;
-            const existing = firestoreState.patients.find(p => p.id === recentP.id);
-            if (!existing) {
-              firestoreState.patients.unshift(recentP);
-            } else {
-              Object.assign(existing, recentP);
-            }
-          });
-          sortPatientsByNewestFirst(firestoreState.patients);
+        if (dId === 'catalog_demandaReal') {
+          demandaRealList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_surgeries') {
+          surgeriesList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_blockedDates') {
+          blockedDatesList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_externalSales') {
+          externalSalesList.push(...(dData.items || []));
+          return;
+        }
+        if (dId === 'catalog_recent_patients') {
+          // Deshabilitado para sobreescritura: multimedica_pacientes ya provee el expediente completo en tiempo real sin truncar vitalSigns ni mutar pacientes.
           return;
         }
         if (dId === 'catalog_pharmacySales') {
@@ -1325,6 +1407,10 @@ export function initRealtimeFirestore(onFirstLoad) {
       firestoreState.administracion_anticipos = uniqueAnticipos;
       firestoreState.external_doctors = doctors;
       firestoreState.accounts_payable = payables;
+      firestoreState.demandaReal = dedupeList(demandaRealList);
+      firestoreState.surgeries = dedupeList(surgeriesList);
+      firestoreState.blockedDates = blockedDatesList;
+      firestoreState.externalSales = dedupeList(externalSalesList);
       if (clinic) firestoreState.clinicInfo = clinic;
 
       notifySubscribers();
@@ -1368,6 +1454,10 @@ export function initRealtimeFirestore(onFirstLoad) {
           const enfermeriaPermisos = [];
           const doctors = [];
           const payables = [];
+          const demandaRealList = [];
+          const surgeriesList = [];
+          const blockedDatesList = [];
+          const externalSalesList = [];
           let clinic = null;
 
           const sortedCacheDocs = [...cacheSnap.docs].sort((a, b) => {
@@ -1396,9 +1486,9 @@ export function initRealtimeFirestore(onFirstLoad) {
           sortedCacheDocs.forEach(docSnap => {
             const dId = docSnap.id;
             const dData = docSnap.data();
-            if (dId === 'state' || !dData._collectionType) return;
+            if (dId === 'state' || (!dData._collectionType && !dId.startsWith('catalog_'))) return;
 
-            const type = dData._collectionType;
+            const type = dData._collectionType || dId;
 
             if (dId === 'catalog_medications_v2') {
               hasCatalogMedicationsV2Fb = true;
@@ -1568,18 +1658,23 @@ export function initRealtimeFirestore(onFirstLoad) {
               payables.push(...(dData.items || []));
               return;
             }
-            if (dId === 'catalog_recent_patients' && Array.isArray(dData.items)) {
-              if (!firestoreState.patients) firestoreState.patients = [];
-              dData.items.forEach(recentP => {
-                if (!recentP || !recentP.id) return;
-                const existing = firestoreState.patients.find(p => p.id === recentP.id);
-                if (!existing) {
-                  firestoreState.patients.unshift(recentP);
-                } else {
-                  Object.assign(existing, recentP);
-                }
-              });
-              sortPatientsByNewestFirst(firestoreState.patients);
+            if (dId === 'catalog_demandaReal') {
+              demandaRealList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_surgeries') {
+              surgeriesList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_blockedDates') {
+              blockedDatesList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_externalSales') {
+              externalSalesList.push(...(dData.items || []));
+              return;
+            }
+            if (dId === 'catalog_recent_patients') {
               return;
             }
             if (dId === 'catalog_pharmacySales') {
@@ -1840,6 +1935,10 @@ export function initRealtimeFirestore(onFirstLoad) {
           firestoreState.administracion_anticipos = uniqueAnticiposFb;
           firestoreState.external_doctors = doctors;
           firestoreState.accounts_payable = payables;
+          firestoreState.demandaReal = dedupeList(demandaRealList);
+          firestoreState.surgeries = dedupeList(surgeriesList);
+          firestoreState.blockedDates = blockedDatesList;
+          firestoreState.externalSales = dedupeList(externalSalesList);
           if (clinic) firestoreState.clinicInfo = clinic;
 
           notifySubscribers();
@@ -1894,7 +1993,7 @@ export async function saveDocumentsBatch(collectionName, items) {
       'administracion_bancos', 'administracion_activos_fijos', 'administracion_asistencias',
       'administracion_asistencias_audit', 'administracion_enfermeria_roles',
       'administracion_enfermeria_cambios', 'administracion_enfermeria_permisos',
-      'external_doctors', 'accounts_payable'
+      'external_doctors', 'accounts_payable', 'demandaReal', 'surgeries', 'blockedDates', 'externalSales'
     ].includes(collectionName) || String(collectionName).startsWith('administracion_');
     if (isCatalog) {
       return true; // No-op: manejado de forma consolidada y atómica en saveAppState para evitar consumo de cuota
@@ -2044,6 +2143,10 @@ export async function purgeAllFirestoreData() {
     firestoreState.administracion_activos_fijos = [];
     firestoreState.external_doctors = [];
     firestoreState.accounts_payable = [];
+    firestoreState.demandaReal = [];
+    firestoreState.surgeries = [];
+    firestoreState.blockedDates = [];
+    firestoreState.externalSales = [];
     firestoreState.clinicInfo = {
       name: "LUGAMED 2.0 - Clínica Médica y Hospital",
       address: "Avenida Las Américas 1-02 Zona 14, Ciudad de Guatemala",
