@@ -1327,8 +1327,16 @@ tbody tr:hover {
 
 /* Print styles */
 @media print {
+  html,
   body {
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
     background: white !important;
+    background-image: none !important;
     color: black !important;
     padding: 0 !important;
     margin: 0 !important;
@@ -1345,10 +1353,17 @@ tbody tr:hover {
   #prescription-print-modal.modal-overlay:not([style*="display: none"]),
   #clinical-history-modal.modal-overlay:not([style*="display: none"]) {
     display: block !important;
-    position: absolute !important;
-    top: 0 !important;
-    left: 0 !important;
+    position: static !important;
+    top: auto !important;
+    left: auto !important;
+    right: auto !important;
+    bottom: auto !important;
     width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: white !important;
+    backdrop-filter: none !important;
     margin: 0 !important;
     padding: 0 !important;
   }
@@ -1359,14 +1374,21 @@ tbody tr:hover {
     box-shadow: none !important;
     max-width: 100% !important;
     width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    animation: none !important;
+    transform: none !important;
     margin: 0 !important;
     padding: 0 !important;
     background: white !important;
-    position: relative !important;
+    position: static !important;
   }
 
   #prescription-print-modal .modal-content::before,
-  #clinical-history-modal .modal-content::before,
+  #clinical-history-modal .modal-content::before {
+    display: none !important;
+  }
   .prescription-preview-box::before {
     display: block !important;
     opacity: 0.08 !important;
@@ -1383,11 +1405,15 @@ tbody tr:hover {
     display: none !important;
   }
   #prescription-print-modal .modal-body,
-  #clinical-history-modal .modal-body {
+  #clinical-history-modal .modal-body,
+  #prescription-preview-content {
+    display: block !important;
+    position: static !important;
     background: white !important;
     padding: 0 !important;
     margin: 0 !important;
     overflow: visible !important;
+    height: auto !important;
     max-height: none !important;
   }
   .prescription-preview-box {
@@ -1397,11 +1423,14 @@ tbody tr:hover {
     margin: 0 !important;
     max-width: 100% !important;
     width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
   }
 
   @page {
     size: letter;
-    margin: 15mm;
+    margin: 12mm;
   }
 
   /* Asegurar que las secciones de encabezado y pie de página de la tabla se repitan nativamente en cada hoja */
@@ -1437,15 +1466,18 @@ tbody tr:hover {
     grid-template-columns: repeat(2, 1fr) !important;
     grid-template-rows: repeat(3, 1fr) !important;
     gap: 4mm !important;
-    height: 248mm !important;
-    max-height: 248mm !important;
+    height: 244mm !important;
+    max-height: 244mm !important;
+    min-height: 0 !important;
     box-sizing: border-box !important;
     padding: 2mm 0 !important;
     margin: 0 !important;
+    border-top: none !important;
+    overflow: visible !important;
     page-break-before: always !important;
     break-before: page !important;
-    page-break-after: always !important;
-    break-after: page !important;
+    page-break-after: auto !important;
+    break-after: auto !important;
     page-break-inside: avoid !important;
     break-inside: avoid !important;
   }
@@ -1465,11 +1497,17 @@ tbody tr:hover {
     page-break-inside: avoid !important;
     break-inside: avoid !important;
     overflow: hidden !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
   /* Modos de filtro de impresión */
   .print-only-vouchers .payroll-master-sheet {
     display: none !important;
+  }
+  .print-only-vouchers .payroll-payslips-page.is-first-voucher-page {
+    page-break-before: auto !important;
+    break-before: auto !important;
   }
   .print-only-master .payroll-payslips-page {
     display: none !important;

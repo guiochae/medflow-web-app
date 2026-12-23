@@ -2617,7 +2617,6 @@ export function showPayrollPrintPreview(payroll, state, initialMode = 'all') {
   printActionBtn.innerHTML = '<span>🖨️</span> Imprimir Documento';
 
   const clinic = state.clinicInfo || {};
-  const logoUrl = 'assets/logo-Db6-vjaU.jpg';
   const dateFormatted = payroll.date ? new Date(payroll.date).toLocaleDateString('es-GT', {
     day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit'
   }) : new Date().toLocaleDateString('es-GT', {
@@ -2738,7 +2737,7 @@ export function showPayrollPrintPreview(payroll, state, initialMode = 'all') {
     }).join('');
 
     payslipsHtmlChunks.push(`
-      <div class="payroll-payslips-page">
+      <div class="payroll-payslips-page${i === 0 ? ' is-first-voucher-page' : ''}">
         ${chunkHtml}
       </div>
     `);
