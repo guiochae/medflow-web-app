@@ -1659,7 +1659,6 @@ export function parsePayrollMonth(monthStr) {
 }
 
 export const PERMANENTLY_EXCLUDED_PAYROLL_CODES = new Set([
-  'EMP-027', 'EMP-27',
   'EMP-008', 'EMP-08', 'EMP-8',
   'EMP-011', 'EMP-11',
   'EMP-012', 'EMP-12',
@@ -1676,7 +1675,7 @@ export function isPermanentlyExcludedEmployeeCode(code) {
   const numMatch = clean.match(/^EMP-(\d+)$/i);
   if (numMatch) {
     const num = parseInt(numMatch[1], 10);
-    const targetNums = [8, 11, 12, 23, 27, 31, 36, 48];
+    const targetNums = [8, 11, 12, 23, 31, 36, 48];
     if (targetNums.includes(num)) return true;
   }
   return false;
@@ -1702,7 +1701,7 @@ export function isEmployeeResignedOrLiquidated(emp, payrollMonthStr, state) {
   ) || emp;
 
   // Colaboradores de planta activos que nunca deben considerarse liquidados
-  const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001'];
+  const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001', 'EMP-027'];
   if (activeProtectedCodes.includes(empCode) || activeProtectedCodes.includes(fullEmp.employee_code)) {
     return false;
   }
@@ -2201,7 +2200,7 @@ export function reconcileAndRecoverLiquidaciones(state) {
     );
     if (emp) {
       // Proteger colaboradores de planta activos
-      const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001'];
+      const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001', 'EMP-027'];
       if (activeProtectedCodes.includes(emp.employee_code)) {
         emp.status = 'Activo';
         delete emp.exitDate;
@@ -2220,8 +2219,17 @@ export function reconcileAndRecoverLiquidaciones(state) {
     }
   });
 
-  // Asegurar que colaboradores legítimos activos permanezcan en estado 'Activo'
-  const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001'];
+  // Asegurar que colaboradores legítimos activos permanezcan en estado 'Activo' y sin liquidaciones fantasma
+  const activeProtectedCodes = ['EMP-033', 'EMP-018', 'EMP-001', 'EMP-027'];
+  const beforeLiqLen = state.administracion_liquidaciones.length;
+  state.administracion_liquidaciones = state.administracion_liquidaciones.filter(l => {
+    if (!l) return false;
+    const code = String(l.employeeCode || '').trim().toUpperCase();
+    return !activeProtectedCodes.includes(code);
+  });
+  if (state.administracion_liquidaciones.length !== beforeLiqLen) {
+    recovered = true;
+  }
   (state.administracion_employees || []).forEach(emp => {
     if (emp && activeProtectedCodes.includes(emp.employee_code)) {
       if (emp.status !== 'Activo') {
